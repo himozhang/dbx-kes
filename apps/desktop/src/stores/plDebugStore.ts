@@ -19,6 +19,7 @@ import type {
   PlDebugVariable,
 } from "@/lib/debug/plDebugProtocol";
 import { executeWithProductionContextGuard } from "@/lib/database/productionExecutionGuard";
+import { planRunToCursor } from "@/lib/debug/plDebugRunToCursor";
 import { productionContextForDatabase, productionDatabases } from "@/lib/database/productionSafety";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { useConnectionStore } from "@/stores/connectionStore";
@@ -370,6 +371,14 @@ export const usePlDebugStore = defineStore("plDebug", () => {
    * target (`reset` clears it), and it never outlives the stack it came from.
    */
   const frameSourceView = ref<PlDebugFrameSourceView | null>(null);
+  /**
+   * 调试源码编辑器里的光标行（1 基）。工具栏的「运行到光标行」需要它，而光标属于
+   * 编辑器实例，所以由编辑器写回 store；光标离开源码时置空。
+   */
+  const editorCursorLine = ref<number | null>(null);
+  function setEditorCursorLine(line: number | null) {
+    editorCursorLine.value = line !== null && Number.isInteger(line) && line > 0 ? line : null;
+  }
   const traceResult = ref<PlDebugTraceResult | null>(null);
   let traceReference: (PlDebugSessionRef & { generation: number }) | null = null;
   const traceRunning = ref(false);
@@ -1927,6 +1936,22 @@ export const usePlDebugStore = defineStore("plDebug", () => {
   }
   /** Runs the debuggee to completion, ignoring every remaining breakpoint. */
   const resumeIgnoreBreakpoints = () => continueWith(() => publicControl("run_to_end"), "resume (ignore breakpoints)", true);
+
+  /**
+   * 运行到光标行：在目标行放一个临时断点后恢复执行，停下（或运行结束）后删掉它。
+   * 与 KStudio「运行到光标处」一致：光标行不留常驻断点，源码视图里也就不用区分
+   * 用户断点与本次临时断点。
+   */
+  async function runToCursor(lineNum: number | null) {
+    const plan = planRunToCursor({ line: lineNum, breakpointLines: breakpointLines.value, stopped: !busy.value && !recoveryRequired.value && hasSession.value && publicSnapshot.value?.state === "paused" });
+    if (plan.temporary) await toggleSourceBreakpoint(plan.line);
+    pushHistory("INFO", `run to cursor: line ${plan.line}${plan.temporary ? " (temporary breakpoint)" : " (existing breakpoint)"}`);
+    try {
+      return await resume();
+    } finally {
+      if (plan.temporary) await toggleSourceBreakpoint(plan.line).catch(() => undefined);
+    }
+  }
   const stepOver = () => continueWith(() => publicControl("step_over"), "step over");
   const stepIn = () => continueWith(() => publicControl("step_in"), "step in");
   const stepOut = () => continueWith(() => publicControl("step_out"), "step out");
@@ -2478,6 +2503,9 @@ export const usePlDebugStore = defineStore("plDebug", () => {
     refreshBreakpoints,
     resume,
     resumeIgnoreBreakpoints,
+    runToCursor,
+    editorCursorLine,
+    setEditorCursorLine,
     stepOver,
     stepIn,
     stepOut,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
-import { AlertTriangle, ArrowDownToLine, ArrowUpFromLine, FastForward, Loader2, Play, Redo2, RefreshCcw, Square, X } from "@lucide/vue";
+import { AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Crosshair, FastForward, Loader2, Play, Redo2, RefreshCcw, Square, X } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { usePlDebugStore } from "@/stores/plDebugStore";
@@ -57,6 +57,9 @@ async function toggleExceptionBreakpoint(enabled: boolean) {
     </Button>
     <Button variant="ghost" size="sm" :disabled="controlsDisabled" :title="t('plDebug.toolbar.stepOut')" @click="runControl(store.stepOut)">
       <ArrowUpFromLine class="h-4 w-4" />
+    </Button>
+    <Button variant="ghost" size="sm" :disabled="controlsDisabled || store.editorCursorLine === null" :title="t('plDebug.toolbar.runToCursor')" @click="runControl(() => store.runToCursor(store.editorCursorLine))">
+      <Crosshair class="h-4 w-4" />
     </Button>
     <Button variant="ghost" size="sm" :disabled="!store.hasSession" :title="t('plDebug.toolbar.abort')" @click="runControl(store.abort)">
       <Square class="h-4 w-4" />

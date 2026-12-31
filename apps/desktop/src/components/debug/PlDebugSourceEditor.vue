@@ -238,6 +238,9 @@ async function mountEditor() {
       readOnlyCompartment.of(EditorState.readOnly.of(!editable.value)),
       EditorView.updateListener.of((update) => {
         if (update.docChanged && draft && draft === anonymousDraft.value && editable.value) draft.source = update.state.doc.toString();
+        // 工具栏「运行到光标行」用的是编辑器里的光标行；跨对象帧视图下光标不代表
+        // 断点目标，因此只在显示目标源码时回写。
+        if (update.selectionSet && !frameView.value) store.setEditorCursorLine(update.state.doc.lineAt(update.state.selection.main.head).number);
       }),
       langSql.sql({ dialect: createDbxCodeMirrorSqlDialect(langSql, "mysql", databaseType) }),
       sqlFunctionHighlight,
