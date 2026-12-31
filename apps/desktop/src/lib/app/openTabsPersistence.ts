@@ -300,6 +300,7 @@ export function serializeOpenTabs(tabs: QueryTab[]): SavedOpenTab[] {
       ...(tab.databaseSearchState ? { databaseSearchState: tab.databaseSearchState } : {}),
       objectBrowser: tab.objectBrowser,
       objectSource: tab.objectSource,
+      ...(tab.packageHeaderSource ? { packageHeaderSource: tab.packageHeaderSource } : {}),
       ...(tab.typeManagementDraft ? { typeManagementDraft: JSON.parse(JSON.stringify(tab.typeManagementDraft)) } : {}),
       ...(tab.objectDetails ? { objectDetails: { ...tab.objectDetails } } : {}),
       ...(tab.sourceView ? { sourceView: true } : {}),
