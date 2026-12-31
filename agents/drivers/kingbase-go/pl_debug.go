@@ -953,6 +953,16 @@ func (s *plDebugSession) snapshot() map[string]any {
 		"frameMappingState":  "verified",
 		"program":            program,
 		"logAvailable":       s.logOutput != "",
+		// pldbgapi has no exception-breakpoint primitive. Reporting the capability
+		// as unavailable keeps the toolbar switch disabled with a reason instead
+		// of accepting a toggle that can never be confirmed.
+		"exceptionBreakpoint": false,
+		"capabilities": map[string]any{
+			"exceptions": map[string]any{
+				"canAttempt": false,
+				"message":    "KingbaseES 调试器（pldbgapi）不提供异常断点，替换为在异常处理代码行上设置断点",
+			},
+		},
 	}
 	if s.targetError != "" {
 		snap["startError"] = s.targetError

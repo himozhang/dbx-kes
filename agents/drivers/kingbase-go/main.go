@@ -466,7 +466,12 @@ func (r *runtimeServer) dispatchPLDebug(method string, params map[string]json.Ra
 		receipt["truncated"] = false
 		return receipt, false, nil
 	case "pl_debug_set_exception_breakpoint":
-		return map[string]any{"ok": true}, false, nil
+		// pldbgapi 没有异常断点原语：把能力明确报为不支持，避免桌面端以为开关生效。
+		receipt := plDebugReceipt(params)
+		receipt["enabled"] = false
+		receipt["serverSupported"] = false
+		receipt["message"] = "KingbaseES 调试器（pldbgapi）不提供异常断点，替换为在异常处理代码行上设置断点"
+		return receipt, false, nil
 	case "pl_debug_compile":
 		// pldbgapi does not require a separate compile step; source is loaded
 		// when create_debug_session attaches to the target. Return success so
@@ -518,23 +523,14 @@ func (r *runtimeServer) plDebugStart(srv *server, params map[string]json.RawMess
 	}
 
 	// Resolve the target OID so pldbgapi can attach. Anonymous blocks use the
-	// fixed pseudo-OID 9999; objects are looked up by schema.name.
+	// fixed pseudo-OID 9999; objects are looked up in the catalog, with the
+	// package name narrowing the match so a package member never attaches to a
+	// same-named standalone routine.
 	targetOID := int64(plDebugAnonymousOID)
 	if schema != "" && objectName != "" {
-		var oid int64
-		row := srv.db.QueryRow(
-			"SELECT oid FROM sys_catalog.sys_proc WHERE proname = $1 AND pronamespace = (SELECT oid FROM sys_catalog.sys_namespace WHERE nspname = $2) LIMIT 1",
-			objectName, schema,
-		)
-		if err := row.Scan(&oid); err != nil {
-			// Fallback to pg_catalog naming for older Kingbase versions.
-			row = srv.db.QueryRow(
-				"SELECT oid FROM pg_catalog.pg_proc WHERE proname = $1 AND pronamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $2) LIMIT 1",
-				objectName, schema,
-			)
-			if err := row.Scan(&oid); err != nil {
-				return nil, false, fmt.Errorf("pl_debug_start: cannot resolve target OID for %s.%s: %v", schema, objectName, err)
-			}
+		oid, resolveErr := r.resolvePLDebugTargetOID(srv, schema, packageName, objectName)
+		if resolveErr != nil {
+			return nil, false, plDebugUnattachedError(schema, packageName, objectName, resolveErr)
 		}
 		targetOID = oid
 	}
@@ -596,7 +592,8 @@ func buildPLDebugCallSQL(schema, packageName, objectName, objectKind string, raw
 	}
 	call := qualified + "(" + strings.Join(args, ", ") + ")"
 	if strings.EqualFold(objectKind, "FUNCTION") {
-		return "SELECT " + call + " FROM DUAL"
+		// KES 的 PG 兼容库不保证存在 DUAL，`SELECT fn(...)` 在两种兼容模式下都成立。
+		return "SELECT " + call
 	}
 	return "CALL " + call
 }
@@ -615,7 +612,9 @@ func plDebugSQLLiteral(param plDebugParam) string {
 	if strings.EqualFold(param.InputState, "null") || strings.EqualFold(param.Mode, "OUT") {
 		return "NULL"
 	}
-	if literal, ok := plDebugBooleanLiteral(param.TypedValue); ok {
+	// 启动对话框对 DATE/TIMESTAMP/CLOB/BLOB/RAW/BOOLEAN 等类型只发送 typedValue，
+	// 普通字符串分支会把它们写成错误的值（尤其是二进制），所以先按类型渲染。
+	if literal, ok := plDebugTypedLiteral(param.TypedValue); ok {
 		return literal
 	}
 	if param.Value == nil {
@@ -628,28 +627,7 @@ func plDebugSQLLiteral(param plDebugParam) string {
 	if plDebugNumericType(param.Type) && isNumericLiteral(value) {
 		return value
 	}
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
-}
-
-func plDebugBooleanLiteral(raw json.RawMessage) (string, bool) {
-	if len(raw) == 0 {
-		return "", false
-	}
-	var typed struct {
-		Kind  string          `json:"kind"`
-		Value json.RawMessage `json:"value"`
-	}
-	if json.Unmarshal(raw, &typed) != nil || typed.Kind != "boolean" {
-		return "", false
-	}
-	var flag bool
-	if json.Unmarshal(typed.Value, &flag) != nil {
-		return "", false
-	}
-	if flag {
-		return "TRUE", true
-	}
-	return "FALSE", true
+	return quotePLDebugString(value)
 }
 
 func plDebugNumericType(typeName string) bool {
