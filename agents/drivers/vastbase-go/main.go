@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +94,32 @@ type completionAssistantResponse struct {
 	FallbackUsed bool                           `json:"fallback_used"`
 }
 
+type queryMessage struct {
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
+}
+
+// A successful Exec is not safe to replay just to recover a missing count.
+func affectedCount(result sql.Result, statement string) (int64, []queryMessage) {
+	rows, err := result.RowsAffected()
+	if err != nil || rows < 0 {
+		return 0, []queryMessage{{Severity: "WARNING", Message: "Affected row count unavailable for one or more statements. The displayed total includes only known counts."}}
+	}
+	if rows == 0 && updateFrom(trimStatementSQL(statement)) {
+		return 0, []queryMessage{{Severity: "WARNING", Message: "Vastbase reported zero rows for UPDATE FROM. Verify the result before retrying the update."}}
+	}
+	return rows, nil
+}
+
+func mergeCountWarnings(messages, warnings []queryMessage) []queryMessage {
+	for _, warning := range warnings {
+		if !slices.Contains(messages, warning) {
+			messages = append(messages, warning)
+		}
+	}
+	return messages
+}
+
 type queryResult struct {
 	Columns         []string        `json:"columns"`
 	ColumnTypes     []string        `json:"column_types"`
@@ -100,6 +127,7 @@ type queryResult struct {
 	SpatialValues   [][]*uint32     `json:"spatial_values,omitempty"`
 	Rows            [][]any         `json:"rows"`
 	AffectedRows    int64           `json:"affected_rows"`
+	Messages        []queryMessage  `json:"messages,omitempty"`
 	ExecutionTimeMS int64           `json:"execution_time_ms"`
 	Truncated       bool            `json:"truncated"`
 }
@@ -111,6 +139,7 @@ type queryPageResult struct {
 	SpatialValues   [][]*uint32     `json:"spatial_values,omitempty"`
 	Rows            [][]any         `json:"rows"`
 	AffectedRows    int64           `json:"affected_rows"`
+	Messages        []queryMessage  `json:"messages,omitempty"`
 	ExecutionTimeMS int64           `json:"execution_time_ms"`
 	Truncated       bool            `json:"truncated"`
 	SessionID       *string         `json:"session_id"`
@@ -138,6 +167,7 @@ type queryPageTimeout struct {
 type rowScanner struct {
 	values       []any
 	destinations []any
+	columnTypes  []string
 	spatial      *spatialDecoder
 }
 
@@ -153,6 +183,8 @@ type server struct {
 	constraintDefinitionUnsupported bool
 	constraintValidatedUnsupported  bool
 	constraintEnabledUnsupported    bool
+	routineKindUnsupported          bool
+	routinePackageUnsupported       bool
 	listTablesStatement             *sql.Stmt
 	connectionRuntime               *connectionRuntime
 	sessionAffinity                 bool
@@ -504,6 +536,8 @@ func (s *server) connect(cp connectParams) error {
 	s.constraintDefinitionUnsupported = false
 	s.constraintValidatedUnsupported = false
 	s.constraintEnabledUnsupported = false
+	s.routineKindUnsupported = false
+	s.routinePackageUnsupported = false
 	s.sessionAffinity = false
 	return nil
 }
@@ -528,6 +562,8 @@ func (s *server) connectWithRuntime(cp connectParams, connectionRuntime *connect
 	s.constraintDefinitionUnsupported = false
 	s.constraintValidatedUnsupported = false
 	s.constraintEnabledUnsupported = false
+	s.routineKindUnsupported = false
+	s.routinePackageUnsupported = false
 	s.sessionAffinity = false
 	return nil
 }
@@ -605,6 +641,8 @@ func (s *server) disconnect() error {
 	s.constraintDefinitionUnsupported = false
 	s.constraintValidatedUnsupported = false
 	s.constraintEnabledUnsupported = false
+	s.routineKindUnsupported = false
+	s.routinePackageUnsupported = false
 	s.connectionRuntime = nil
 	s.sessionAffinity = false
 	s.resetSchemaCache()
@@ -707,8 +745,8 @@ func (s *server) executeQuery(opts queryOptions) (queryResult, error) {
 	if err != nil {
 		return queryResult{}, err
 	}
-	affected, _ := execResult.RowsAffected()
-	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
+	affected, messages := affectedCount(execResult, sqlText)
+	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, Messages: messages, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
 }
 
 func (s *server) queryRows(sqlText string, schema string, timeoutSecs int) (*sql.Rows, *sql.Conn, context.CancelFunc, error) {
@@ -780,7 +818,7 @@ func (s *server) executeQueryPage(opts queryOptions, pageSize int) (queryPageRes
 	defer s.noteSQLSessionState(sqlText)
 	if !isQuerySQL(sqlText) {
 		result, err := s.executeQuery(opts)
-		return queryPageResult{Columns: result.Columns, ColumnTypes: result.ColumnTypes, SpatialColumns: result.SpatialColumns, SpatialValues: result.SpatialValues, Rows: result.Rows, AffectedRows: result.AffectedRows, ExecutionTimeMS: result.ExecutionTimeMS, Truncated: result.Truncated}, err
+		return queryPageResult{Columns: result.Columns, ColumnTypes: result.ColumnTypes, SpatialColumns: result.SpatialColumns, SpatialValues: result.SpatialValues, Rows: result.Rows, AffectedRows: result.AffectedRows, Messages: result.Messages, ExecutionTimeMS: result.ExecutionTimeMS, Truncated: result.Truncated}, err
 	}
 	rows, conn, cancel, timeout, err := s.queryRowsForPage(sqlText, opts.Schema, opts.TimeoutSecs)
 	if err != nil {
@@ -802,7 +840,7 @@ func (s *server) executeQueryPage(opts queryOptions, pageSize int) (queryPageRes
 		maxRows = defaultMaxRows
 	}
 	columnTypes := columnTypeNames(rows)
-	session := &querySession{rows: rows, conn: conn, columns: columns, columnTypes: columnTypes, scanner: newRowScanner(len(columns), newSpatialDecoder(columnTypes)), remaining: maxRows, timeoutSecs: opts.TimeoutSecs, cancel: cancel}
+	session := &querySession{rows: rows, conn: conn, columns: columns, columnTypes: columnTypes, scanner: newRowScanner(len(columns), columnTypes, newSpatialDecoder(columnTypes)), remaining: maxRows, timeoutSecs: opts.TimeoutSecs, cancel: cancel}
 	result, err := readQuerySessionPage(session, pageSize)
 	timedOut := timeout.stop()
 	result.ExecutionTimeMS = time.Since(start).Milliseconds()
@@ -926,7 +964,7 @@ func readRows(rows *sql.Rows, maxRows int) (queryResult, error) {
 	}
 	columnTypes := columnTypeNames(rows)
 	spatial := newSpatialDecoder(columnTypes)
-	scanner := newRowScanner(len(columns), spatial)
+	scanner := newRowScanner(len(columns), columnTypes, spatial)
 	result := queryResult{Columns: columns, ColumnTypes: columnTypes, Rows: make([][]any, 0, min(maxRows, 1024))}
 	spatialValues := make([][]*uint32, 0, min(maxRows, 1024))
 	for rows.Next() {
@@ -947,10 +985,11 @@ func readRows(rows *sql.Rows, maxRows int) (queryResult, error) {
 	return result, rows.Err()
 }
 
-func newRowScanner(count int, spatial *spatialDecoder) *rowScanner {
+func newRowScanner(count int, columnTypes []string, spatial *spatialDecoder) *rowScanner {
 	scanner := &rowScanner{
 		values:       make([]any, count),
 		destinations: make([]any, count),
+		columnTypes:  columnTypes,
 		spatial:      spatial,
 	}
 	for index := range scanner.values {
@@ -969,9 +1008,16 @@ func (scanner *rowScanner) scan(rows *sql.Rows) ([]any, []*uint32, error) {
 		return scanner.spatial.normalizeRow(result)
 	}
 	for index, value := range result {
-		result[index] = normalizeValue(value)
+		result[index] = normalizeValue(value, scanner.columnTypeName(index))
 	}
 	return result, nil, nil
+}
+
+func (scanner *rowScanner) columnTypeName(index int) string {
+	if index < 0 || index >= len(scanner.columnTypes) {
+		return ""
+	}
+	return scanner.columnTypes[index]
 }
 
 func columnTypeNames(rows *sql.Rows) []string {
@@ -1007,32 +1053,36 @@ func (s *server) executeTransaction(params map[string]json.RawMessage) (queryRes
 		return queryResult{}, err
 	}
 	var affected int64
+	var messages []queryMessage
 	for _, statement := range statements {
 		result, execErr := tx.ExecContext(ctx, trimStatementSQL(statement))
 		if execErr != nil {
 			_ = tx.Rollback()
 			return queryResult{}, execErr
 		}
-		rows, _ := result.RowsAffected()
+		rows, warning := affectedCount(result, statement)
+		messages = mergeCountWarnings(messages, warning)
 		affected += rows
 	}
 	if err := tx.Commit(); err != nil {
 		return queryResult{}, err
 	}
-	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
+	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, Messages: messages, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
 }
 
 func (s *server) executeBatch(params map[string]json.RawMessage) (queryResult, error) {
 	start := time.Now()
 	var affected int64
+	var messages []queryMessage
 	for _, statement := range stringSliceParam(params, "statements") {
 		result, err := s.executeQuery(queryOptions{SQL: statement, Schema: stringParam(params, "schema")})
 		if err != nil {
 			return queryResult{}, err
 		}
+		messages = mergeCountWarnings(messages, result.Messages)
 		affected += result.AffectedRows
 	}
-	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
+	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, Messages: messages, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
 }
 
 func (s *server) operationConn(schema string, timeoutSecs int) (*sql.Conn, context.Context, context.CancelFunc, error) {
@@ -1118,6 +1168,11 @@ func buildDSNWithSSLMode(cp connectParams, sslMode string) string {
 		"dbname=" + quoteDSNValue(cp.Database),
 		"sslmode=" + sslMode,
 		"connect_timeout=15",
+		// openGauss-connector-go-pq omits client_encoding from its defaults and
+		// performs no client-side decoding, so a GB18030/GBK database would
+		// inherit server_encoding and stream non-UTF-8 bytes verbatim unless
+		// UTF8 is requested explicitly in the startup packet.
+		"client_encoding=UTF8",
 	}
 	if cp.CACertPath != "" {
 		parts = append(parts, "sslrootcert="+quoteDSNValue(cp.CACertPath))
@@ -1129,7 +1184,7 @@ func buildDSNWithSSLMode(cp connectParams, sslMode string) string {
 		parts = append(parts, "sslkey="+quoteDSNValue(cp.ClientKeyPath))
 	}
 	for _, parameter := range nativeURLParams(cp.URLParams) {
-		if !strings.EqualFold(parameter.Key, "sslmode") {
+		if !strings.EqualFold(parameter.Key, "sslmode") && !strings.EqualFold(parameter.Key, "client_encoding") {
 			parts = append(parts, parameter.Key+"="+quoteDSNValue(parameter.Value))
 		}
 	}
@@ -1201,6 +1256,15 @@ func nativeConnectionStringSSLMode(value string) (string, bool) {
 	return sslMode, found
 }
 
+func isOverriddenNativeDSNParam(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "sslmode", "client_encoding", "clientencoding", "characterencoding", "useunicode":
+		return true
+	default:
+		return false
+	}
+}
+
 func rewriteNativeConnectionStringSSLMode(value, sslMode string) string {
 	if isAgentNativeURL(value) {
 		baseAndQuery, fragment, hasFragment := strings.Cut(value, "#")
@@ -1210,7 +1274,7 @@ func rewriteNativeConnectionStringSSLMode(value, sslMode string) string {
 			for _, pair := range strings.Split(query, "&") {
 				key, _, _ := strings.Cut(pair, "=")
 				decodedKey, err := url.QueryUnescape(key)
-				if err == nil && strings.EqualFold(decodedKey, "sslmode") {
+				if err == nil && isOverriddenNativeDSNParam(decodedKey) {
 					continue
 				}
 				if pair != "" {
@@ -1218,7 +1282,7 @@ func rewriteNativeConnectionStringSSLMode(value, sslMode string) string {
 				}
 			}
 		}
-		pairs = append(pairs, "sslmode="+url.QueryEscape(sslMode))
+		pairs = append(pairs, "sslmode="+url.QueryEscape(sslMode), "client_encoding=UTF8")
 		result := base + "?" + strings.Join(pairs, "&")
 		if hasFragment {
 			result += "#" + fragment
@@ -1227,15 +1291,15 @@ func rewriteNativeConnectionStringSSLMode(value, sslMode string) string {
 	}
 
 	fields := splitNativeDSNFields(value)
-	result := make([]string, 0, len(fields)+1)
+	result := make([]string, 0, len(fields)+2)
 	for _, field := range fields {
 		key, _, ok := strings.Cut(field, "=")
-		if ok && strings.EqualFold(strings.TrimSpace(key), "sslmode") {
+		if ok && isOverriddenNativeDSNParam(key) {
 			continue
 		}
 		result = append(result, field)
 	}
-	result = append(result, "sslmode="+sslMode)
+	result = append(result, "sslmode="+sslMode, "client_encoding=UTF8")
 	return strings.Join(result, " ")
 }
 
@@ -1316,7 +1380,7 @@ func isSafeParamKey(value string) bool {
 	return true
 }
 
-func normalizeValue(value any) any {
+func normalizeValue(value any, columnTypeName string) any {
 	switch typed := value.(type) {
 	case nil:
 		return nil
@@ -1326,6 +1390,20 @@ func normalizeValue(value any) any {
 		}
 		return map[string]string{"$binary": base64.StdEncoding.EncodeToString(typed)}
 	case time.Time:
+		// Vastbase timestamp/date/time columns are wall-clock values without an
+		// instant/timezone. The openGauss driver decodes them into time.Time using
+		// a local/UTC label; RFC3339Nano would leak a synthetic "T" and "Z" into
+		// both the grid and copied INSERT statements. Format them the same way
+		// the server/psql prints them, while keeping timestamptz/timetz as instants.
+		if isVastbaseTimeOnlyType(columnTypeName) {
+			return typed.Format("15:04:05.999999999")
+		}
+		if isVastbaseDateOnlyType(columnTypeName) {
+			return typed.Format("2006-01-02")
+		}
+		if isVastbaseTimezoneLessDateTime(columnTypeName) {
+			return typed.Format("2006-01-02 15:04:05.999999999")
+		}
 		return typed.Format(time.RFC3339Nano)
 	case int8:
 		return int64(typed)
@@ -1337,6 +1415,39 @@ func normalizeValue(value any) any {
 		return float64(typed)
 	default:
 		return typed
+	}
+}
+
+func normalizedVastbaseColumnType(columnTypeName string) string {
+	normalized := strings.ToUpper(strings.TrimSpace(columnTypeName))
+	if index := strings.LastIndexByte(normalized, '.'); index >= 0 {
+		normalized = normalized[index+1:]
+	}
+	if index := strings.IndexByte(normalized, '('); index >= 0 {
+		normalized = normalized[:index]
+	}
+	return strings.ReplaceAll(strings.TrimSpace(normalized), " ", "")
+}
+
+func isVastbaseTimezoneLessDateTime(columnTypeName string) bool {
+	switch normalizedVastbaseColumnType(columnTypeName) {
+	case "TIMESTAMP", "TIMESTAMPWITHOUTTIMEZONE":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVastbaseDateOnlyType(columnTypeName string) bool {
+	return normalizedVastbaseColumnType(columnTypeName) == "DATE"
+}
+
+func isVastbaseTimeOnlyType(columnTypeName string) bool {
+	switch normalizedVastbaseColumnType(columnTypeName) {
+	case "TIME", "TIMEWITHOUTTIMEZONE":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1410,7 +1521,49 @@ func errorResponse(id json.RawMessage, method, agentSessionID string, err error)
 }
 
 func trimStatementSQL(sqlText string) string {
-	return strings.TrimRight(strings.TrimSpace(sqlText), "; \t\r\n")
+	trimmed := strings.TrimSpace(sqlText)
+	if vastbasePackageDDLNeedsTerminator(trimmed) {
+		return strings.TrimRight(trimmed, " \t\r\n")
+	}
+	return strings.TrimRight(trimmed, "; \t\r\n")
+}
+
+// vastbasePackageDDLNeedsTerminator reports whether the statement is a
+// A-compatibility CREATE PACKAGE [BODY]. The kernel grammar only finishes the
+// package after the `END <name>;` terminator, so the trailing semicolon is part
+// of the statement and must survive trimming — stripping it makes the server
+// reject the statement with "package variable/function/procedure is not
+// terminated at end of input". The Oracle driver keeps terminators for PL/SQL
+// blocks for the same reason.
+func vastbasePackageDDLNeedsTerminator(sqlText string) bool {
+	start := strings.ToUpper(strings.TrimSpace(sqlText))
+	for {
+		if strings.HasPrefix(start, "--") {
+			newline := strings.IndexAny(start, "\r\n")
+			if newline < 0 {
+				return false
+			}
+			start = strings.ToUpper(strings.TrimSpace(start[newline:]))
+			continue
+		}
+		if strings.HasPrefix(start, "/*") {
+			end := strings.Index(start, "*/")
+			if end < 0 {
+				return false
+			}
+			start = strings.ToUpper(strings.TrimSpace(start[end+2:]))
+			continue
+		}
+		break
+	}
+	fields := strings.Fields(start)
+	if len(fields) < 2 || fields[0] != "CREATE" {
+		return false
+	}
+	if fields[1] == "PACKAGE" {
+		return true
+	}
+	return len(fields) > 3 && fields[1] == "OR" && fields[2] == "REPLACE" && fields[3] == "PACKAGE"
 }
 
 func isQuerySQL(sqlText string) bool {
@@ -1462,11 +1615,77 @@ func isQuerySQL(sqlText string) bool {
 		}
 	}
 	switch strings.ToLower(sqlText[:end]) {
-	case "select", "with", "show", "explain":
+	case "with":
+		// A row reader drops the driver's command tag for a CTE ending in
+		// UPDATE ... FROM. Preserve row-returning and ambiguous WITH forms.
+		return !updateFrom(sqlText)
+	case "select", "show", "explain":
 		return true
 	default:
 		return false
 	}
+}
+
+// updateFrom recognizes only a top-level UPDATE ... FROM without
+// RETURNING. It never rewrites or retries the statement. Uncertain dialect
+// constructs stay on the established query path.
+func updateFrom(statement string) bool {
+	// Quoted names, string literals and comments can contain punctuation
+	// that has no bearing on the executable statement.
+	text := strings.TrimRight(strings.TrimSpace(maskSQLText(statement, false)), "; \t\r\n")
+	if strings.Contains(text, "*/") || strings.ContainsAny(text, "#\\[;") {
+		return false
+	}
+	depth := 0
+	afterGroup, update, from := false, false, false
+	for i := 0; i < len(text); {
+		switch text[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+			afterGroup = depth == 0
+		case ',':
+			if depth == 0 {
+				afterGroup = false
+			}
+		default:
+			if depth == 0 && sqlIdentifierByte(text[i]) {
+				start := i
+				for i < len(text) && sqlIdentifierByte(text[i]) {
+					i++
+				}
+				word := strings.ToLower(text[start:i])
+				if start == 0 && word == "update" {
+					update = true
+				} else if update {
+					if word == "returning" {
+						return false
+					}
+					from = from || word == "from"
+				} else if afterGroup {
+					switch word {
+					case "as": // CTE column-name list, not the query body.
+						afterGroup = false
+					case "update":
+						update = true
+					default:
+						return false
+					}
+				}
+				continue
+			}
+		}
+		i++
+	}
+	return depth == 0 && from
+}
+
+func sqlIdentifierByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' || b >= 0x80
 }
 
 func quoteIdentifier(value string) string {

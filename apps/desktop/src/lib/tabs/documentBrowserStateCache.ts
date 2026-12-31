@@ -14,6 +14,7 @@ export interface DocumentBrowserDataSnapshot {
   documents: Record<string, unknown>[];
   copyDocuments: Record<string, unknown>[];
   copyDocumentsAvailable: boolean;
+  pageSourceIndexes?: number[];
   gridColumns: string[];
   gridColumnTypes: string[];
   total?: number;
@@ -27,6 +28,8 @@ export interface DocumentBrowserStateSnapshot {
   filterInput: string;
   /** Whether manual and structured query filters are applied; defaults to true. */
   filterEnabled?: boolean;
+  /** Applied Elasticsearch text search for this index tab. */
+  elasticsearchTextSearch?: string;
   /** Manual JSON sort text from the collection sort input. */
   sortInput: string;
   /** Structured-filter contribution applied on top of the manual filter. */
@@ -35,6 +38,8 @@ export interface DocumentBrowserStateSnapshot {
   documentFilterRules: DocumentFilterRule[];
   /** Zero-based page position; only meaningful for skip-based stores. */
   page: number;
+  /** Page size of this MongoDB tab, including any changes since it opened. */
+  pageSize?: number;
   /** DataGrid local value filters, keyed by column index. */
   localColumnFilters?: Record<string, string[]>;
   /** Column names corresponding to the local filter indexes. */

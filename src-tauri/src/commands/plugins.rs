@@ -144,6 +144,141 @@ struct PluginBinaryEventPayload {
     data_base64: String,
 }
 
+/// Event name for host observation events delivered to plugin UIs.
+pub const HOST_OBSERVATION_EVENT: &str = "dbx-host-observation";
+/// Event name signalling that the bus dropped events before delivery.
+pub const HOST_OBSERVATION_GAP_EVENT: &str = "dbx-host-observation-gap";
+/// Method name used when forwarding host observations to sidecar backends.
+pub const HOST_OBSERVATION_SIDECAR_METHOD: &str = "host/observation";
+
+/// Wire the host observation bus to both plugin run surfaces.
+///
+/// * UI: every event goes out as `dbx-host-observation`; each plugin bridge
+///   filters by the `host.observe:*` permissions of its own manifest, so the
+///   permission boundary lives in one place (pluginHostBridge.ts).
+/// * Sidecar: events are pushed as `host/observation` notifications to
+///   already-running sessions that declared the matching permission. High
+///   frequency delta streams stay UI-only (see
+///   `HostObservationEvent::is_delivered_to_sidecar`).
+/// * Back-pressure: the bus is a bounded broadcast channel, so a lagging
+///   consumer is disconnected with a `Lagged(n)` error instead of blocking
+///   publishers. Both bridges turn that into an explicit gap signal
+///   (`dbx-host-observation-gap`, `host/observation_gap`) rather than leaving
+///   consumers to infer drops from `id` gaps, which permission filtering and
+///   concurrent publishers make meaningless.
+pub fn install_host_observation_bridge(app: &tauri::AppHandle, state: Arc<AppState>) {
+    let app_handle = app.clone();
+    let mut observations = state.host_observations.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match observations.recv().await {
+                Ok(event) => {
+                    let _ = app_handle.emit(HOST_OBSERVATION_EVENT, event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    log::warn!("Desktop host observation bridge skipped {skipped} events");
+                    let _ = app_handle.emit(HOST_OBSERVATION_GAP_EVENT, serde_json::json!({ "skipped": skipped }));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let plugin_host = state.plugin_host.clone();
+    let mut observations = state.host_observations.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match observations.recv().await {
+                Ok(event) => {
+                    if !event.is_delivered_to_sidecar() {
+                        continue;
+                    }
+                    let Some(permission) =
+                        dbx_core::models::observability::HostObservationEvent::permission_for_kind(&event.kind)
+                    else {
+                        continue;
+                    };
+                    let Ok(params) = serde_json::to_value(&event) else {
+                        continue;
+                    };
+                    plugin_host.broadcast_observation(permission, HOST_OBSERVATION_SIDECAR_METHOD, params);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    log::warn!("Desktop host observation sidecar bridge skipped {skipped} events");
+                    plugin_host.broadcast_observation_gap(skipped);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Register a plugin workbench as a host observation observer.
+///
+/// Interest is what gates payload construction upstream (see
+/// `HostObservationBus::is_enabled`): the shell bridges stay subscribed for the
+/// whole process, so their receivers cannot express "nobody is watching".
+/// `owner_id` is per workbench mount so several tabs of one plugin are
+/// refcounted independently; the permissions come from the installed manifest,
+/// never from the caller.
+///
+/// The owner id is scoped by the calling webview's label. A renderer can vanish
+/// without running its unmount path (window teardown, WebView2 renderer crash
+/// and reload), so the shell releases the whole `<label>/` scope on page load
+/// and window destruction instead of trusting the frontend cleanup.
+#[tauri::command]
+pub async fn set_plugin_observation_interest(
+    state: State<'_, Arc<AppState>>,
+    webview: tauri::Webview,
+    owner_id: String,
+    plugin_id: String,
+) -> Result<(), String> {
+    let owner_id = observation_interest_owner(webview.label(), &owner_id);
+    let registry = state.plugins.clone();
+    let permissions = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, String>(registry.find_plugin(&plugin_id)?.map(|plugin| plugin.manifest.permissions))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    match permissions {
+        Some(permissions) => {
+            state.host_observations.interest().acquire(&owner_id, &permissions);
+        }
+        // Uninstalled between mount and registration: nothing to observe.
+        None => state.host_observations.interest().release(&owner_id),
+    }
+    Ok(())
+}
+
+/// Drop a workbench's observation interest (`set_plugin_observation_interest`'s
+/// counterpart). Unknown owners are a no-op.
+#[tauri::command]
+pub async fn clear_plugin_observation_interest(
+    state: State<'_, Arc<AppState>>,
+    webview: tauri::Webview,
+    owner_id: String,
+) -> Result<(), String> {
+    state.host_observations.interest().release(&observation_interest_owner(webview.label(), &owner_id));
+    Ok(())
+}
+
+/// Owner id namespace for one webview. `release_webview_observation_interest`
+/// drops everything under it, so a destroyed renderer cannot leave interest
+/// behind and keep payload construction enabled forever.
+pub fn observation_interest_owner(webview_label: &str, owner_id: &str) -> String {
+    format!("{webview_label}/{owner_id}")
+}
+
+/// Release every workbench interest registered by `webview_label`.
+///
+/// Called from renderer teardown paths that cannot run the frontend's unmount
+/// handler (webview destruction, renderer crash reload). Returns the number of
+/// owners released (0 is the common, harmless case).
+pub fn release_webview_observation_interest(state: &AppState, webview_label: &str) -> usize {
+    let prefix = format!("{webview_label}/");
+    state.host_observations.interest().release_prefix(&prefix)
+}
+
 pub fn install_plugin_event_bridge(app: &tauri::AppHandle, state: Arc<AppState>) {
     let app_handle = app.clone();
     let mut events = state.plugin_host.subscribe_events();
@@ -585,7 +720,7 @@ pub async fn uninstall_jdbc_plugin(state: State<'_, Arc<AppState>>) -> Result<Jd
 #[tauri::command]
 pub async fn list_jdbc_drivers(state: State<'_, Arc<AppState>>) -> Result<Vec<JdbcDriverInfo>, String> {
     let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::list_jdbc_drivers(&root_dir))
+    tauri::async_runtime::spawn_blocking(move || jdbc::desktop::list_drivers(&root_dir))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -593,7 +728,7 @@ pub async fn list_jdbc_drivers(state: State<'_, Arc<AppState>>) -> Result<Vec<Jd
 #[tauri::command]
 pub async fn list_jdbc_maven_bundles(state: State<'_, Arc<AppState>>) -> Result<Vec<JdbcMavenBundleInfo>, String> {
     let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::list_jdbc_maven_bundles(&root_dir))
+    tauri::async_runtime::spawn_blocking(move || jdbc::desktop::list_maven_bundles(&root_dir))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -601,7 +736,7 @@ pub async fn list_jdbc_maven_bundles(state: State<'_, Arc<AppState>>) -> Result<
 #[tauri::command]
 pub async fn list_jdbc_local_bundles(state: State<'_, Arc<AppState>>) -> Result<Vec<JdbcLocalBundleInfo>, String> {
     let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::list_jdbc_local_bundles(&root_dir))
+    tauri::async_runtime::spawn_blocking(move || jdbc::desktop::list_local_bundles(&root_dir))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -612,12 +747,28 @@ pub async fn install_jdbc_driver_from_maven(
     request: JdbcMavenInstallRequest,
 ) -> Result<Vec<JdbcDriverInfo>, String> {
     let env = state.external_driver_runtime_env("jdbc")?;
-    jdbc::install_jdbc_driver_from_maven(state.plugins.root_dir(), request, env).await
+    jdbc::install_maven_driver_files(state.plugins.root_dir(), request, env).await?;
+    list_jdbc_drivers(state).await
 }
 
 #[tauri::command]
 pub async fn install_prestosql_jdbc_driver(state: State<'_, Arc<AppState>>) -> Result<Vec<JdbcDriverInfo>, String> {
-    jdbc::install_prestosql_jdbc_driver(state.plugins.root_dir()).await
+    jdbc::install_prestosql_driver_files(state.plugins.root_dir()).await?;
+    list_jdbc_drivers(state).await
+}
+
+// Mutation replies replace the UI's driver list just like an explicit refresh.
+async fn update_jdbc_drivers(
+    state: &AppState,
+    update: impl FnOnce(&std::path::Path) -> Result<(), String> + Send + 'static,
+) -> Result<Vec<JdbcDriverInfo>, String> {
+    let root = state.plugins.root_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        update(&root)?;
+        jdbc::desktop::list_drivers(&root)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -625,18 +776,12 @@ pub async fn import_jdbc_drivers(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
 ) -> Result<Vec<JdbcDriverInfo>, String> {
-    let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::import_jdbc_drivers(&root_dir, &paths))
-        .await
-        .map_err(|err| err.to_string())?
+    update_jdbc_drivers(&state, move |root| jdbc::import_driver_files(root, &paths)).await
 }
 
 #[tauri::command]
 pub async fn delete_jdbc_driver(state: State<'_, Arc<AppState>>, path: String) -> Result<Vec<JdbcDriverInfo>, String> {
-    let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::delete_jdbc_driver(&root_dir, &path))
-        .await
-        .map_err(|err| err.to_string())?
+    update_jdbc_drivers(&state, move |root| jdbc::remove_driver_file(root, &path).map(|_| ())).await
 }
 
 #[tauri::command]
@@ -644,10 +789,7 @@ pub async fn delete_jdbc_maven_bundle(
     state: State<'_, Arc<AppState>>,
     bundle_id: String,
 ) -> Result<Vec<JdbcDriverInfo>, String> {
-    let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::delete_jdbc_maven_bundle(&root_dir, &bundle_id))
-        .await
-        .map_err(|err| err.to_string())?
+    update_jdbc_drivers(&state, move |root| jdbc::remove_maven_bundle(root, &bundle_id)).await
 }
 
 #[tauri::command]
@@ -655,12 +797,72 @@ pub async fn delete_jdbc_local_bundle(
     state: State<'_, Arc<AppState>>,
     bundle_id: String,
 ) -> Result<Vec<JdbcDriverInfo>, String> {
-    let root_dir = state.plugins.root_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || jdbc::delete_jdbc_local_bundle(&root_dir, &bundle_id))
-        .await
-        .map_err(|err| err.to_string())?
+    update_jdbc_drivers(&state, move |root| jdbc::remove_local_bundle(root, &bundle_id)).await
 }
 
 fn emit_agent_progress(app: &tauri::AppHandle, event: AgentProgressEvent) {
     let _ = app.emit("agent-install-progress", event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+
+    #[test]
+    fn jdbc_mutation_replies_keep_rejected_bundles_out_of_the_desktop_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        let old = dir.path().join("old");
+        let sources = ["driver.jar", "helper.jar"].map(|name| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, name).unwrap();
+            file.to_string_lossy().into_owned()
+        });
+        jdbc::import_driver_files(&old, &sources).unwrap();
+        std::fs::rename(old, &root).unwrap();
+        let storage =
+            tauri::async_runtime::block_on(dbx_core::persistence::test_storage::open(&dir.path().join("storage.db")))
+                .unwrap();
+        let state = Arc::new(AppState::new_with_plugin_and_agent_dir_and_app_version(
+            storage,
+            root.clone(),
+            dir.path().join("agents"),
+            env!("CARGO_PKG_VERSION"),
+        ));
+        let app = mock_builder()
+            .manage(state.clone())
+            .invoke_handler(tauri::generate_handler![
+                list_jdbc_drivers,
+                list_jdbc_local_bundles,
+                import_jdbc_drivers,
+                delete_jdbc_driver,
+            ])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let invoke = |cmd: &str, args: Value| -> Value {
+            let request = tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }.parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.into(),
+            };
+            get_ipc_response(&webview, request).unwrap().deserialize().unwrap()
+        };
+        let bundles = invoke("list_jdbc_local_bundles", json!({}));
+        let helper = std::path::Path::new(bundles[0]["artifacts"][1]["path"].as_str().unwrap());
+        assert!(helper.starts_with(&root));
+        std::fs::write(helper, b"broken.jar").unwrap(); // Same size, different checksum.
+        assert_eq!(invoke("list_jdbc_local_bundles", json!({})), json!([]));
+        let imported = invoke("import_jdbc_drivers", json!({ "paths": [sources[0]] }));
+        assert_eq!(imported, invoke("list_jdbc_drivers", json!({})));
+        assert_eq!(imported.as_array().unwrap().len(), 1);
+        assert_eq!(invoke("delete_jdbc_driver", json!({ "path": imported[0]["path"] })), json!([]));
+        tauri::async_runtime::block_on(state.shutdown(Duration::from_secs(1)));
+    }
 }

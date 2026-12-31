@@ -1,25 +1,31 @@
+import { sqlDocumentText } from "@/lib/editor/sqlDocumentText";
 import type { CompletionContext } from "@codemirror/autocomplete";
-import { syntaxTreeAvailable } from "@codemirror/language";
+import { syntaxParserRunning, syntaxTreeAvailable } from "@codemirror/language";
 import { type QueryCompletionOption } from "./useQueryEditorBatchSelection";
-import { type SqlTextRange } from "@/lib/sql/sqlStatementRanges";
-import { executableStatementRangeCacheForDoc, statementGutterStartIndexHasStartAt } from "@/lib/sql/executableStatementRangeCache";
+import { firstStatementStartingAfter, type SqlTextRange } from "@/lib/sql/sqlStatementRanges";
+import { executableStatementRangeCacheForDoc, statementGutterCodeBlockAt, statementGutterStartIndexHasStartAt } from "@/lib/sql/executableStatementRangeCache";
+import { createCodeBlockDecorationsExtension } from "@/lib/editor/codemirrorCodeBlockDecorations";
 import { createDeferredEditorTask } from "@/lib/editor/deferredEditorTask";
 import { currentStatementFrameRangeTo } from "@/lib/sql/currentStatementFrame";
 import { expandToBoundedSqlStatementWindow } from "@/lib/sql/insertValueHints";
 import { createSqlSignatureTooltipDom } from "@/lib/editor/sqlSignatureTooltip";
-import { getSqlFunctionSignatureHelp } from "@/lib/sql/sqlCompletion";
+import { buildSqlProcedureSignatureHelp, getSqlFunctionSignatureHelp } from "@/lib/sql/sqlCompletion";
 import { shellLineCommentTheme, sqlSemanticHighlightTheme } from "@/lib/editor/editorThemes";
-import { createStatementGutterMarkerDom } from "@/lib/editor/codemirrorStatementGutter";
+import { createStatementGutterMarkerDom, type StatementGutterMarkerKind } from "@/lib/editor/codemirrorStatementGutter";
 import { compareSqlCompletions } from "@/lib/editor/sqlCompletionPresentation";
 import { currentStatementFrameLayer } from "@/lib/editor/codemirrorCurrentStatementFrameLayer";
 import { createSqlAliasHighlights } from "@/lib/editor/codemirrorSqlAliasHighlights";
+import { createSqlAliasRenameHighlightExtension } from "@/lib/editor/codemirrorSqlAliasRename";
+import { createSqlFunctionHighlight } from "@/lib/editor/codemirrorSqlFunctionHighlight";
 import { elasticsearchLanguage } from "@/lib/elasticsearch/elasticsearchLanguage";
-import { createDbxCodeMirrorSqlDialect, supportsQueryEditorSqlLanguage } from "@/lib/editor/codemirrorSqlDialect";
+import { createDbxCodeMirrorSqlDialect, sqlRegionDialectSpec, supportsQueryEditorSqlLanguage } from "@/lib/editor/codemirrorSqlDialect";
 import { createLargeDocumentSqlLanguage } from "@/lib/editor/codemirrorLargeDocumentSqlLanguage";
 import { createSqlWindowTreeParser } from "@/lib/editor/codemirrorSqlWindowTree";
+import { sqlRegionDialect } from "@/lib/editor/sqlRegionFoldRanges";
 import { graphQueryLanguage, isGraphQueryDatabase } from "@/lib/graph/graphQueryLanguage";
 import { getGraphFunctionSignatureHelp } from "@/lib/graph/graphSignatureHelp";
-import { sqlSemanticTableNameSpansForSyntaxTree } from "@/lib/editor/codemirrorSqlSemanticHighlight";
+import { sqlSemanticHighlightSpansForSyntaxTree } from "@/lib/editor/codemirrorSqlSemanticHighlight";
+import type { SqlSemanticHighlightSpan, SqlSemanticHighlightTokenKind } from "@/lib/sql/semantic/types";
 import { queryEditorCommentTokens, queryEditorLineCommentToken, queryEditorWordLanguageData } from "@/lib/editor/queryEditorLineComment";
 import { queryEditorStatementDatabaseType } from "@/lib/mongo/mongoSql";
 import { createShellLineCommentHighlight } from "@/lib/editor/codemirrorShellLineCommentHighlight";
@@ -27,13 +33,13 @@ import type { StatementExecutionMarker } from "@/lib/tabs/tabPresentation";
 import { resolveSqlDialectId } from "@/lib/sql/semantic/dialect";
 import type { DatabaseType } from "@/types/database";
 import type { ComputedRef } from "vue";
-import type { EditorView as EditorViewType } from "@codemirror/view";
+import type { EditorView as EditorViewType, Tooltip, ViewUpdate } from "@codemirror/view";
 import type { Composer } from "vue-i18n";
-import type { useSettingsStore } from "@/stores/settingsStore";
+import { DEFAULT_EDITOR_SETTINGS, type useSettingsStore } from "@/stores/settingsStore";
 import type { QueryEditorProps } from "./queryEditorTypes";
 import type { QueryEditorCodeMirrorRuntime, QueryEditorCodeMirrorModules } from "./queryEditorCodeMirrorRuntime";
 import type { useQueryEditorDiagnostics } from "./useQueryEditorDiagnostics";
-import type { useQueryEditorCompletion } from "./useQueryEditorCompletion";
+import type { SqlCompletionAsyncLoadingKind, useQueryEditorCompletion } from "./useQueryEditorCompletion";
 import type { useQueryEditorBatchSelection } from "./useQueryEditorBatchSelection";
 import type { useQueryEditorStatementBoundaries } from "./useQueryEditorStatementBoundaries";
 import type { ExecutableStatementRangeCache } from "@/lib/sql/executableStatementRangeCache";
@@ -63,6 +69,8 @@ interface QueryEditorSqlExtensionsOptions {
   /** False once the document is too large for the full Lezer grammar; a lighter stream tokenizer takes over. */
   syntaxParsingEnabled: () => boolean;
 }
+
+let completionTooltipInstanceSeq = 0;
 
 export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensionsOptions) {
   const {
@@ -235,6 +243,8 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
     constructor(
       readonly canExecute: boolean,
       readonly marker?: StatementExecutionMarker,
+      readonly kind: StatementGutterMarkerKind = "statement",
+      readonly codeBlockName = "",
     ) {
       super();
     }
@@ -243,6 +253,8 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
       return (
         other instanceof StatementGutterMarker &&
         other.canExecute === this.canExecute &&
+        other.kind === this.kind &&
+        other.codeBlockName === this.codeBlockName &&
         other.marker?.status === this.marker?.status &&
         other.marker?.successCount === this.marker?.successCount &&
         other.marker?.errorCount === this.marker?.errorCount &&
@@ -251,9 +263,11 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
     }
 
     toDOM() {
+      const executeLabel = this.kind === "code-block" ? (this.codeBlockName ? t("editor.codeBlock.executeNamed", { name: this.codeBlockName }) : t("editor.codeBlock.execute")) : t("editor.contextMenu.executeCurrent");
       return createStatementGutterMarkerDom({
         canExecute: this.canExecute,
-        executeLabel: t("editor.contextMenu.executeCurrent"),
+        executeLabel,
+        kind: this.kind,
         status: this.marker?.status,
         statusLabel: this.marker ? statementExecutionMarkerTitle(this.marker) : undefined,
       });
@@ -302,8 +316,17 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
             // ChangeSet while typing) instead of a full-document re-parse per
             // keystroke. The click handler still resolves the exact range on
             // demand, so display-level approximation never affects execution.
-            const canExecute = showRunButtons && statementGutterStartIndexHasStartAt(statementBoundariesForState(currentView.state).startsIndex, line.from);
-            return canExecute || executionMarker ? new StatementGutterMarker(canExecute, executionMarker) : null;
+            if (showRunButtons) {
+              const startsIndex = statementBoundariesForState(currentView.state).startsIndex;
+              const codeBlock = statementGutterCodeBlockAt(startsIndex, line.from);
+              if (codeBlock) {
+                return new StatementGutterMarker(true, executionMarker, "code-block", codeBlock.name);
+              }
+              if (statementGutterStartIndexHasStartAt(startsIndex, line.from)) {
+                return new StatementGutterMarker(true, executionMarker, "statement");
+              }
+            }
+            return executionMarker ? new StatementGutterMarker(false, executionMarker) : null;
           },
           lineMarkerChange(update) {
             // Redraw once the debounced full rebuild has landed.
@@ -322,16 +345,84 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
 
   codeMirrorRuntime.buildSqlSignatureExtension = () => {
     if (!supportsQueryEditorSqlLanguage(props.databaseType)) return [];
-    return showTooltip.compute(["doc", "selection"], (currentState) => {
+    const { getProcedureCall, loadProcedureSignatures } = options.completion;
+    const readCall = (currentState: import("@codemirror/state").EditorState) => {
       const cursor = currentState.selection.main.head;
       // Signature detection only scans backward from the cursor, so window the
       // text instead of materializing the whole document prefix on every
-      // keystroke — doc.toString() was O(document) per key on large scripts.
+      // keystroke. Flattening the text was O(document) per key on large scripts.
       const windowFrom = Math.max(0, cursor - SQL_SIGNATURE_HELP_WINDOW_CHARS);
       const source = currentState.doc.sliceString(windowFrom, cursor);
+      return { cursor, source, truncatedPrefix: windowFrom > 0 };
+    };
+    const readProcedure = (state: import("@codemirror/state").EditorState) => {
+      const { source, truncatedPrefix } = readCall(state);
+      const call = isGraphQueryDatabase(props.databaseType) ? null : getProcedureCall(source, truncatedPrefix);
+      return call && { call, source };
+    };
+    const procedureCall = StateField.define({
+      create: readProcedure,
+      update: (previous, transaction) => (transaction.docChanged || transaction.selection ? readProcedure(transaction.state) : previous),
+    });
+    type ProcedureSignatures = { name: string; signatures: string[] };
+    const setProcedureSignatures = StateEffect.define<ProcedureSignatures>();
+    const procedureSignatures = StateField.define<ProcedureSignatures | null>({
+      create: () => null,
+      update(previous, transaction) {
+        for (const effect of transaction.effects) {
+          if (effect.is(setProcedureSignatures)) return effect.value;
+        }
+        return previous;
+      },
+    });
+    const procedureLookup = ViewPlugin.fromClass(
+      class {
+        private pending: { name: string } | null = null;
+
+        constructor(view: EditorViewType) {
+          this.lookup(view);
+        }
+
+        update(update: import("@codemirror/view").ViewUpdate) {
+          if (update.docChanged || update.selectionSet || update.focusChanged) this.lookup(update.view);
+        }
+
+        destroy() {
+          this.pending = null;
+        }
+
+        private lookup(view: EditorViewType) {
+          const procedure = view.state.field(procedureCall);
+          if (!procedure || !view.hasFocus) {
+            this.pending = null;
+            return;
+          }
+          const { call, source } = procedure;
+          if (this.pending?.name === call.name) return;
+          this.pending = null;
+          if (view.state.field(procedureSignatures)?.name === call.name) return;
+          const request = { name: call.name };
+          this.pending = request;
+          void loadProcedureSignatures(call, source)
+            .then((signatures) => {
+              if (this.pending !== request) return;
+              this.pending = null;
+              if (!signatures) return;
+              view.dispatch({ effects: setProcedureSignatures.of({ name: request.name, signatures }) });
+            })
+            .catch(() => {
+              if (this.pending === request) this.pending = null;
+            });
+        }
+      },
+    );
+    const tooltip = showTooltip.compute(["doc", "selection", procedureCall, procedureSignatures], (currentState) => {
+      const { cursor, source, truncatedPrefix } = readCall(currentState);
+      const procedure = currentState.field(procedureCall);
+      const loaded = currentState.field(procedureSignatures);
       const signature = isGraphQueryDatabase(props.databaseType)
-        ? getGraphFunctionSignatureHelp(source, cursor - windowFrom, props.databaseType, { truncatedPrefix: windowFrom > 0 })
-        : getSqlFunctionSignatureHelp(source, cursor - windowFrom, options.sqlFunctionDatabaseType?.() ?? props.databaseType, sqlDriverProfile.value, { truncatedPrefix: windowFrom > 0 });
+        ? getGraphFunctionSignatureHelp(source, source.length, props.databaseType, { truncatedPrefix })
+        : ((procedure && loaded?.name === procedure.call.name ? buildSqlProcedureSignatureHelp(procedure.call, loaded.signatures) : null) ?? getSqlFunctionSignatureHelp(source, source.length, options.sqlFunctionDatabaseType?.() ?? props.databaseType, sqlDriverProfile.value, { truncatedPrefix }));
       if (!signature) return null;
       return {
         pos: cursor,
@@ -340,17 +431,209 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
         create: () => ({ dom: createSqlSignatureTooltipDom(signature) }),
       };
     });
+    return [procedureCall, procedureSignatures, procedureLookup, tooltip];
   };
+
+  const completionTooltipInstanceClass = `cm-dbx-completion-${++completionTooltipInstanceSeq}`;
+  const COMPLETION_LOADING_DELAY_MS = 150;
+
+  function completionLoadingLabel(kind: SqlCompletionAsyncLoadingKind | null, hasExistingCandidates: boolean): string {
+    if (kind === "tables") return t("editor.completion.loadingMoreTables");
+    if (kind === "columns") return t("editor.completion.loadingMoreColumns");
+    return hasExistingCandidates ? t("editor.completion.loadingMore") : t("common.loading");
+  }
+
+  function createCompletionLoadingElement(doc: Document, className: string, label: string): HTMLDivElement {
+    const container = doc.createElement("div");
+    container.className = className;
+    container.setAttribute("role", "status");
+    container.setAttribute("aria-live", "polite");
+    const spinner = doc.createElement("span");
+    spinner.className = "cm-completion-loading-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const text = doc.createElement("span");
+    text.className = "cm-completion-loading-label";
+    text.textContent = label;
+    container.append(spinner, text);
+    return container;
+  }
+
+  const setCompletionLoading = StateEffect.define<Tooltip | null>();
+  const completionLoading = StateField.define<Tooltip | null>({
+    create: () => null,
+    update(previous, transaction) {
+      for (const effect of transaction.effects) {
+        if (effect.is(setCompletionLoading)) return effect.value;
+      }
+      return transaction.docChanged || transaction.selection ? null : previous;
+    },
+    provide: (field) => showTooltip.from(field),
+  });
+  const completionLoadingPlugin = ViewPlugin.fromClass(
+    class {
+      private view: EditorViewType;
+      private emptyTimer: ReturnType<typeof setTimeout> | undefined;
+      private popupTimer: ReturnType<typeof setTimeout> | undefined;
+      private popupFooter: HTMLDivElement | null = null;
+      private popupHost: HTMLElement | null = null;
+      private unsubscribeLoading: (() => void) | null;
+
+      constructor(view: EditorViewType) {
+        this.view = view;
+        this.unsubscribeLoading = options.completion.onAsyncLoadingChange(() => {
+          this.sync(this.view, false);
+        });
+        this.sync(view, false);
+      }
+
+      private asyncKind(): SqlCompletionAsyncLoadingKind | null {
+        return options.completion.getAsyncLoadingKind();
+      }
+
+      private status(view: EditorViewType) {
+        return options.modules.completionStatus(view.state);
+      }
+
+      private hasCandidates(view: EditorViewType) {
+        return options.modules.currentCompletions(view.state).length > 0;
+      }
+
+      private needsEmptyTooltip(view: EditorViewType): boolean {
+        return view.hasFocus && this.status(view) === "pending" && !this.hasCandidates(view);
+      }
+
+      private needsInPopupIndicator(view: EditorViewType): boolean {
+        const status = this.status(view);
+        if (!status || !this.hasCandidates(view)) return false;
+        return status === "pending" || this.asyncKind() !== null;
+      }
+
+      private findAutocompleteTooltip(view: EditorViewType): HTMLElement | null {
+        return view.dom.ownerDocument.querySelector<HTMLElement>(`.cm-tooltip-autocomplete.${completionTooltipInstanceClass}`);
+      }
+
+      private clearEmptyTimer() {
+        clearTimeout(this.emptyTimer);
+        this.emptyTimer = undefined;
+      }
+
+      private clearPopupTimer() {
+        clearTimeout(this.popupTimer);
+        this.popupTimer = undefined;
+      }
+
+      private showPopupFooter(view: EditorViewType) {
+        const popup = this.findAutocompleteTooltip(view);
+        if (!popup || !this.needsInPopupIndicator(view)) {
+          this.hidePopupFooter();
+          return;
+        }
+        const kind = this.asyncKind() ?? "metadata";
+        const label = completionLoadingLabel(kind, true);
+        if (!this.popupFooter) {
+          this.popupFooter = createCompletionLoadingElement(view.dom.ownerDocument, "cm-completion-popup-loading", label);
+          this.popupFooter.addEventListener("mousedown", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+          });
+        } else {
+          const labelElement = this.popupFooter.querySelector<HTMLElement>(".cm-completion-loading-label");
+          if (labelElement && labelElement.textContent !== label) labelElement.textContent = label;
+        }
+        if (this.popupHost && this.popupHost !== popup) {
+          delete this.popupHost.dataset.dbxCompletionLoading;
+        }
+        this.popupHost = popup;
+        popup.dataset.dbxCompletionLoading = kind;
+        if (this.popupFooter.parentElement !== popup) {
+          popup.appendChild(this.popupFooter);
+        }
+      }
+
+      private hidePopupFooter() {
+        this.clearPopupTimer();
+        if (this.popupFooter?.parentElement) {
+          this.popupFooter.remove();
+        }
+        if (this.popupHost) {
+          delete this.popupHost.dataset.dbxCompletionLoading;
+          this.popupHost = null;
+        }
+      }
+
+      private sync(view: EditorViewType, resetDelays: boolean) {
+        const wantsEmpty = this.needsEmptyTooltip(view);
+        if (resetDelays || !wantsEmpty) this.clearEmptyTimer();
+        if (this.emptyTimer === undefined && wantsEmpty !== !!view.state.field(completionLoading)) {
+          this.emptyTimer = setTimeout(
+            () => {
+              this.emptyTimer = undefined;
+              const tooltip: Tooltip | null = this.needsEmptyTooltip(view)
+                ? {
+                    pos: view.state.selection.main.head,
+                    above: true,
+                    create: () => ({
+                      dom: createCompletionLoadingElement(view.dom.ownerDocument, "cm-completion-loading", completionLoadingLabel(this.asyncKind(), false)),
+                    }),
+                  }
+                : null;
+              if (view.dom.isConnected || !tooltip) {
+                view.dispatch({ effects: setCompletionLoading.of(tooltip) });
+              }
+            },
+            wantsEmpty ? COMPLETION_LOADING_DELAY_MS : 0,
+          );
+        }
+
+        const wantsInPopup = this.needsInPopupIndicator(view);
+        if (!wantsInPopup) {
+          this.hidePopupFooter();
+          return;
+        }
+        if (this.popupFooter?.parentElement && this.popupHost === this.findAutocompleteTooltip(view)) {
+          this.showPopupFooter(view);
+          return;
+        }
+        if (resetDelays) this.clearPopupTimer();
+        if (this.popupTimer === undefined) {
+          this.popupTimer = setTimeout(() => {
+            this.popupTimer = undefined;
+            this.showPopupFooter(view);
+          }, COMPLETION_LOADING_DELAY_MS);
+        }
+      }
+
+      update(update: ViewUpdate) {
+        this.view = update.view;
+        this.sync(update.view, update.docChanged || update.selectionSet);
+      }
+
+      destroy() {
+        this.unsubscribeLoading?.();
+        this.unsubscribeLoading = null;
+        this.clearEmptyTimer();
+        this.hidePopupFooter();
+      }
+    },
+  );
+  const completionLoadingTheme = EditorView.baseTheme({
+    ".cm-completion-loading": { padding: "3px 8px", pointerEvents: "none", whiteSpace: "nowrap" },
+  });
 
   codeMirrorRuntime.buildSqlCompletionExtension = () => {
     if (!supportsQueryEditorSqlLanguage(props.databaseType)) return [];
-    return autocompletion({
+    const completionExtension = autocompletion({
       activateOnTyping: true,
+      // DBeaver-style auto-activation delay: typing bursts do not pop the list
+      // until the pause elapses (#15340). CodeMirror treats this as the gap
+      // between the last keystroke and activation.
+      activateOnTypingDelay: Math.max(0, Number.isFinite(settingsStore.editorSettings.completionAutoActivationDelayMs) ? settingsStore.editorSettings.completionAutoActivationDelayMs : DEFAULT_EDITOR_SETTINGS.completionAutoActivationDelayMs),
       defaultKeymap: false,
       selectOnOpen: settingsStore.editorSettings.selectFirstCompletionOnOpen,
       compareCompletions: (a, b) => compareSqlCompletions(a, b, settingsStore.editorSettings.sortCompletionColumnsAlphabetically),
       // Keep normal completion lists virtualized; batch-field selection needs every row in the DOM.
       maxRenderedOptions: batchSelection.expandedRendering ? Number.MAX_SAFE_INTEGER : 100,
+      tooltipClass: () => completionTooltipInstanceClass,
       optionClass: (completion) => ((completion as QueryCompletionOption).dbxBatchColumnSelectionAction ? "cm-batch-column-selection-action" : ""),
       addToOptions: [
         { position: 5, render: renderBatchColumnSelectionActionMarker },
@@ -358,9 +641,11 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
       ],
       override: [async (context: CompletionContext) => provideSqlCompletions(context)],
     });
+    return [completionExtension, completionLoading, completionLoadingPlugin, completionLoadingTheme];
   };
 
   const shellLineCommentHighlightPlugin = createShellLineCommentHighlight({ ViewPlugin, Decoration, highlightingFor, syntaxTree });
+  const sqlFunctionHighlightPlugin = createSqlFunctionHighlight({ ViewPlugin, Decoration, syntaxTree });
 
   codeMirrorRuntime.parseSqlWindowTree = createSqlWindowTreeParser(langSql, {
     key: () => `${options.sqlSyntaxDialect?.() ?? props.syntaxDialect ?? props.dialect}|${props.databaseType}|${sqlDriverProfile.value}`,
@@ -368,18 +653,19 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
   });
 
   codeMirrorRuntime.buildSqlLanguageExtension = () => {
+    const syntaxDialect = options.sqlSyntaxDialect?.() ?? props.syntaxDialect ?? props.dialect;
+    const dialect = createDbxCodeMirrorSqlDialect(langSql, syntaxDialect, props.databaseType, sqlDriverProfile.value);
     const commentDatabaseType = queryEditorStatementDatabaseType(props.databaseType, props.mongoQueryLanguage);
     return [
+      sqlRegionDialect.of(sqlRegionDialectSpec(dialect, syntaxDialect, props.databaseType)),
       props.databaseType === "elasticsearch" || props.databaseType === "easysearch"
-        ? elasticsearchLanguage(createDbxCodeMirrorSqlDialect(langSql, options.sqlSyntaxDialect?.() ?? props.syntaxDialect ?? props.dialect, props.databaseType, sqlDriverProfile.value).language.parser, () => !boundedAnalysisEnabled())
+        ? elasticsearchLanguage(dialect.language.parser, () => !boundedAnalysisEnabled())
         : isGraphQueryDatabase(props.databaseType)
           ? graphQueryLanguage(props.databaseType)
           : supportsQueryEditorSqlLanguage(props.databaseType)
             ? syntaxParsingEnabled()
-              ? langSql.sql({
-                  dialect: createDbxCodeMirrorSqlDialect(langSql, options.sqlSyntaxDialect?.() ?? props.syntaxDialect ?? props.dialect, props.databaseType, sqlDriverProfile.value, sqlStatementParameterOptions()),
-                })
-              : createLargeDocumentSqlLanguage(langSql, options.sqlSyntaxDialect?.() ?? props.syntaxDialect ?? props.dialect, props.databaseType, sqlStatementParameterOptions())
+              ? langSql.sql({ dialect: createDbxCodeMirrorSqlDialect(langSql, syntaxDialect, props.databaseType, sqlDriverProfile.value, sqlStatementParameterOptions()) })
+              : createLargeDocumentSqlLanguage(langSql, syntaxDialect, props.databaseType, sqlStatementParameterOptions())
             : [],
       // Non-SQL editors (MongoDB shell) keep the SQL grammar for highlighting, so override the
       // comment marker that toggleLineComment reads from language data.
@@ -394,9 +680,39 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
 
   const MAX_FULL_DOCUMENT_SQL_SEMANTIC_HIGHLIGHT_LENGTH = 128_000;
 
+  const MAX_SQL_SEMANTIC_HIGHLIGHT_VISIBLE_RANGE_LENGTH = 32 * 1024;
+
+  const MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOW_LENGTH = 96 * 1024;
+
+  const MAX_SQL_SEMANTIC_HIGHLIGHT_SPANS = 1_000;
+
   const SQL_SEMANTIC_HIGHLIGHT_DEBOUNCE_MS = 100;
 
+  const SQL_SEMANTIC_HIGHLIGHT_FRAME_BUDGET_MS = 6;
+
   const refreshSqlSemanticHighlightEffect = StateEffect.define<null>();
+
+  const semanticHighlightMarks: Record<SqlSemanticHighlightTokenKind, ReturnType<typeof Decoration.mark>> = {
+    table: Decoration.mark({
+      class: "cm-sql-table-name",
+      attributes: {
+        "data-sql-token": "table",
+      },
+    }),
+    schema: Decoration.mark({
+      class: "cm-sql-schema-name",
+      attributes: {
+        "data-sql-token": "schema",
+      },
+    }),
+    unusedOutput: Decoration.mark({ class: "cm-sql-unused-output" }),
+    alias: Decoration.mark({
+      class: "cm-sql-table-alias",
+      attributes: {
+        "data-sql-token": "alias",
+      },
+    }),
+  };
 
   codeMirrorRuntime.buildSqlSemanticHighlightExtension = () => {
     if (!supportsQueryEditorSqlLanguage(props.databaseType) || isGraphQueryDatabase(props.databaseType)) return [];
@@ -405,9 +721,16 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
       ViewPlugin.fromClass(
         class {
           decorations: import("@codemirror/view").DecorationSet;
-          private refreshTask = createDeferredEditorTask(() => {
-            if (this.currentView.dom.isConnected) this.currentView.dispatch({ effects: refreshSqlSemanticHighlightEffect.of(null) });
-          }, SQL_SEMANTIC_HIGHLIGHT_DEBOUNCE_MS);
+          private frame: number | null = null;
+          private resume: (() => import("@codemirror/view").DecorationSet) | null = null;
+          private refresh = () => {
+            if (!this.currentView.dom.isConnected) {
+              this.cancelRefresh();
+              return;
+            }
+            this.currentView.dispatch({ effects: refreshSqlSemanticHighlightEffect.of(null) });
+          };
+          private refreshTask = createDeferredEditorTask(this.refresh, SQL_SEMANTIC_HIGHLIGHT_DEBOUNCE_MS);
           private cachedDoc: import("@codemirror/state").Text | null = null;
           private prewarmedDoc: import("@codemirror/state").Text | null = null;
           private cachedSql = "";
@@ -416,12 +739,16 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
           private cachedWindows: Array<{
             from: number;
             to: number;
-            spans: Array<{ start: number; end: number }>;
+            spans: SqlSemanticHighlightSpan[];
           }> = [];
 
           constructor(private currentView: import("@codemirror/view").EditorView) {
             this.decorations = Decoration.none;
-            this.decorations = this.buildDecorations(currentView);
+            if (boundedAnalysisEnabled()) {
+              this.scheduleRefresh(currentView);
+            } else {
+              this.decorations = this.buildDecorations(currentView);
+            }
           }
 
           update(update: import("@codemirror/view").ViewUpdate) {
@@ -432,8 +759,9 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
               return;
             }
             if (refreshRequested) {
+              const resume = this.resume;
               this.cancelRefresh();
-              this.decorations = this.buildDecorations(update.view);
+              this.decorations = resume && !update.viewportChanged ? resume() : this.buildDecorations(update.view);
             } else if (update.viewportChanged) {
               // Keep existing decorations while scrolling. Parse only after the
               // viewport settles instead of blocking CodeMirror's layout update.
@@ -442,12 +770,16 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
           }
 
           scheduleRefresh(currentView: import("@codemirror/view").EditorView) {
+            this.cancelRefresh();
             this.currentView = currentView;
             this.refreshTask.schedule();
           }
 
           cancelRefresh() {
             this.refreshTask.cancel();
+            if (this.frame !== null) this.currentView.dom.ownerDocument.defaultView?.cancelAnimationFrame(this.frame);
+            this.frame = null;
+            this.resume = null;
           }
 
           destroy() {
@@ -459,23 +791,25 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
             const doc = currentView.state.doc;
             if (this.cachedDoc !== doc || this.cachedDialectId !== dialectId || this.cachedDatabaseType !== props.databaseType) {
               this.cachedDoc = doc;
-              this.cachedSql = doc.toString();
+              this.cachedSql = sqlDocumentText(doc);
               this.cachedDialectId = dialectId;
               this.cachedDatabaseType = props.databaseType;
               this.cachedWindows = [];
             }
 
             const sql = this.cachedSql;
-            const shouldPrewarmFullDocument = !boundedAnalysisEnabled() && this.cachedWindows.length === 0 && this.prewarmedDoc !== doc && sql.length <= MAX_FULL_DOCUMENT_SQL_SEMANTIC_HIGHLIGHT_LENGTH;
+            const bounded = boundedAnalysisEnabled();
+            const shouldPrewarmFullDocument = !bounded && this.cachedWindows.length === 0 && this.prewarmedDoc !== doc && sql.length <= MAX_FULL_DOCUMENT_SQL_SEMANTIC_HIGHLIGHT_LENGTH;
             const windows: Array<{
               from: number;
               to: number;
-              spans: Array<{ start: number; end: number }>;
+              spans: SqlSemanticHighlightSpan[];
             }> = [];
             const pendingWindows: Array<{ from: number; to: number }> = [];
             const rangesToHighlight = shouldPrewarmFullDocument ? [{ from: 0, to: sql.length }] : currentView.visibleRanges;
             for (const visibleRange of rangesToHighlight) {
-              const cached = this.cachedWindows.find((candidate) => candidate.from <= visibleRange.from && candidate.to >= visibleRange.to);
+              const clampedTo = shouldPrewarmFullDocument ? visibleRange.to : Math.min(visibleRange.to, visibleRange.from + MAX_SQL_SEMANTIC_HIGHLIGHT_VISIBLE_RANGE_LENGTH);
+              const cached = this.cachedWindows.find((candidate) => candidate.from <= visibleRange.from && candidate.to >= clampedTo);
               if (cached) {
                 if (!windows.includes(cached)) windows.push(cached);
                 continue;
@@ -483,7 +817,8 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
 
               // Colouring only needs the neighbourhood of what is on screen; the exact window would
               // re-lex and re-tokenize a whole 100k-value IN list or INSERT on every typing pause.
-              const next = expandToBoundedSqlStatementWindow(sql, visibleRange.from, visibleRange.to, dialectId);
+              const next = shouldPrewarmFullDocument ? visibleRange : expandToBoundedSqlStatementWindow(sql, visibleRange.from, clampedTo, dialectId);
+              if (!shouldPrewarmFullDocument && next.to - next.from > MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOW_LENGTH) continue;
               const cachedWindow = this.cachedWindows.find((candidate) => candidate.from <= next.from && candidate.to >= next.to);
               if (cachedWindow) {
                 if (!windows.includes(cachedWindow)) windows.push(cachedWindow);
@@ -491,57 +826,90 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
               }
 
               const previous = pendingWindows[pendingWindows.length - 1];
-              if (previous && next.from <= previous.to) previous.to = Math.max(previous.to, next.to);
-              else pendingWindows.push({ ...next });
+              if (previous && next.from <= previous.to && (shouldPrewarmFullDocument || Math.max(previous.to, next.to) - previous.from <= MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOW_LENGTH)) {
+                previous.to = Math.max(previous.to, next.to);
+              } else {
+                pendingWindows.push({ ...next });
+              }
             }
 
-            if (pendingWindows.length > 0) {
+            const highlightOptions = { databaseType: props.databaseType, dialect: sqlBehaviorDialect() };
+            let tree: ReturnType<typeof syntaxTree> | null = null;
+            if (pendingWindows.length && syntaxParsingEnabled()) {
               const requestedTo = Math.max(...pendingWindows.map((window) => window.to));
-              const tree = boundedAnalysisEnabled() ? (syntaxTreeAvailable(currentView.state, requestedTo) ? syntaxTree(currentView.state) : null) : ensureSyntaxTree(currentView.state, requestedTo, requestedTo === sql.length ? 250 : 25);
-              if (!tree) {
-                // The Lezer parse has not reached the pending windows yet (long
-                // documents). Keep the decorations that are still valid and let
-                // the deferred refresh rebuild them once parsing catches up —
-                // returning an empty set here wiped table-name colors after
-                // scrolling stopped or when a freshly mounted editor (tab
-                // switch) had no later viewport change to trigger a rebuild.
+              tree = bounded ? (syntaxTreeAvailable(currentView.state, requestedTo) ? syntaxTree(currentView.state) : null) : ensureSyntaxTree(currentView.state, requestedTo, requestedTo === sql.length ? 250 : 25);
+              if (!tree && (!bounded || syntaxParserRunning(currentView))) {
+                // Keep valid colours until Lezer catches up. If it stopped before reaching the
+                // viewport, use the same window parser as documents past the grammar budget.
                 this.scheduleRefresh(currentView);
                 return this.decorations;
               }
-              if (shouldPrewarmFullDocument) this.prewarmedDoc = doc;
-              for (const window of pendingWindows) {
-                const entry = {
-                  ...window,
-                  spans: sqlSemanticTableNameSpansForSyntaxTree(sql, window, tree, {
-                    databaseType: props.databaseType,
-                    dialect: sqlBehaviorDialect(),
-                  }),
-                };
-                this.cachedWindows.push(entry);
-                windows.push(entry);
-              }
-              if (this.cachedWindows.length > MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOWS) {
-                this.cachedWindows.splice(0, this.cachedWindows.length - MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOWS);
-              }
+              if (tree && shouldPrewarmFullDocument) this.prewarmedDoc = doc;
             }
 
-            const ranges = windows.flatMap((window) => window.spans);
-            return Decoration.set(
-              ranges.map((range) =>
-                Decoration.mark({
-                  class: "cm-sql-table-name",
-                  attributes: {
-                    "data-sql-token": "table",
-                  },
-                }).range(range.start, range.end),
-              ),
-              true,
-            );
+            // Reserve room before starting, since a scroll can interrupt any batch. Keep every
+            // visible window even when the viewport exceeds the normal off-screen cache budget.
+            const visibleCount = windows.length + pendingWindows.length;
+            if (this.cachedWindows.length + pendingWindows.length > MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOWS) {
+              const pinned = new Set(windows);
+              const history = this.cachedWindows.filter((entry) => !pinned.has(entry));
+              const keep = Math.max(0, MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOWS - visibleCount);
+              this.cachedWindows = history.slice(Math.max(0, history.length - keep)).concat(windows);
+            }
+
+            const win = currentView.dom.ownerDocument.defaultView;
+            const parseWindowTree = codeMirrorRuntime.parseSqlWindowTree;
+            let cursor = 0;
+            const renderBatch = (): import("@codemirror/view").DecorationSet => {
+              const deadline = performance.now() + SQL_SEMANTIC_HIGHLIGHT_FRAME_BUDGET_MS;
+              let chars = 0;
+              while (cursor < pendingWindows.length) {
+                const window = pendingWindows[cursor];
+                const length = window.to - window.from;
+                // A long-line viewport can contain dozens of disjoint fragments. Always finish at
+                // least one window, then yield before parsing another large fragment. Retain the
+                // cursor so later frames neither expand nor parse the same windows again.
+                if (bounded && win && chars > 0 && (chars + length > MAX_SQL_SEMANTIC_HIGHLIGHT_WINDOW_LENGTH || performance.now() >= deadline)) {
+                  this.resume = renderBatch;
+                  this.frame = win.requestAnimationFrame(this.refresh);
+                  return this.decorations;
+                }
+                let spans: SqlSemanticHighlightSpan[];
+                if (tree) {
+                  spans = sqlSemanticHighlightSpansForSyntaxTree(sql, window, tree, highlightOptions);
+                } else {
+                  if (!parseWindowTree) break;
+                  const windowSql = sql.slice(window.from, window.to);
+                  const windowTree = parseWindowTree(windowSql);
+                  spans = sqlSemanticHighlightSpansForSyntaxTree(windowSql, { from: 0, to: windowSql.length }, windowTree, highlightOptions).map((span) => ({
+                    start: span.start + window.from,
+                    end: span.end + window.from,
+                    kind: span.kind,
+                  }));
+                }
+                const entry = { ...window, spans };
+                this.cachedWindows.push(entry);
+                windows.push(entry);
+                cursor++;
+                chars += length;
+              }
+
+              // A bounded window may omit a later reference in the same statement.
+              const allRanges = windows.flatMap((window) => (window.from === 0 && window.to === sql.length ? window.spans : window.spans.filter((span) => span.kind !== "unusedOutput")));
+              const ranges = !shouldPrewarmFullDocument && allRanges.length > MAX_SQL_SEMANTIC_HIGHLIGHT_SPANS ? allRanges.filter((span) => currentView.visibleRanges.some((visible) => span.end > visible.from && span.start < visible.to)).slice(0, MAX_SQL_SEMANTIC_HIGHLIGHT_SPANS) : allRanges;
+              return Decoration.set(
+                ranges.map((range) => semanticHighlightMarks[range.kind].range(range.start, range.end)),
+                true,
+              );
+            };
+            return renderBatch();
           }
         },
         { decorations: (value) => value.decorations },
       ),
+      createSqlAliasRenameHighlightExtension(),
       sqlSemanticHighlightTheme(EditorView),
+      sqlFunctionHighlightPlugin,
       shellLineCommentTheme(EditorView),
     ];
   };
@@ -560,32 +928,24 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
           // repaints the exact frame once typing pauses.
           return { from: boundaries.frameRange.from, to: currentStatementFrameTo(view, { from: boundaries.frameRange.from, to: boundaries.frameRange.to, sql: "" }) };
         }
-        if (boundedAnalysisEnabled() && !boundaries.fresh) return null;
+        if (!boundaries.fresh) return null;
         let range = currentExecutableStatementRange(view);
         if (!range) {
           const cursorLine = view.state.doc.lineAt(cursorPos);
-          cache.value = executableStatementRangeCacheForDoc(cache.value, view.state.doc, queryEditorStatementDatabaseType(props.databaseType, props.mongoQueryLanguage), sqlStatementParameterOptions());
+          cache.value = executableStatementRangeCacheForDoc(cache.value, view.state.doc, queryEditorStatementDatabaseType(props.databaseType, props.mongoQueryLanguage), sqlStatementParameterOptions(), undefined, view.state.facet(sqlRegionDialect));
           // Find ranges that overlap the cursor line, then expand to include
           // adjacent ranges (handles parser fragments from edge cases like
           // ultra-long comments splitting a statement).
           let mergedFrom = cursorLine.from;
           let mergedTo = cursorLine.from;
-          let changed = true;
-          while (changed) {
-            changed = false;
-            for (const cachedRange of cache.value.ranges) {
-              // Only merge ranges that overlap the cursor line or are adjacent
-              // to the current merged region
-              if (cachedRange.from <= mergedTo && cachedRange.to >= mergedFrom) {
-                const newFrom = Math.min(mergedFrom, cachedRange.from);
-                const newTo = Math.max(mergedTo, cachedRange.to);
-                if (newFrom !== mergedFrom || newTo !== mergedTo) {
-                  mergedFrom = newFrom;
-                  mergedTo = newTo;
-                  changed = true;
-                }
-              }
-            }
+          const ranges = cache.value.ranges;
+          const next = firstStatementStartingAfter(ranges, cursorLine.from);
+          for (let i = next - 1; i >= 0 && ranges[i].to >= mergedFrom; i--) {
+            mergedFrom = ranges[i].from;
+            mergedTo = Math.max(mergedTo, ranges[i].to);
+          }
+          for (let i = next; i < ranges.length && ranges[i].from <= mergedTo; i++) {
+            mergedTo = Math.max(mergedTo, ranges[i].to);
           }
           if (mergedTo > mergedFrom) {
             range = { from: mergedFrom, to: mergedTo, sql: view.state.doc.sliceString(mergedFrom, mergedTo) };
@@ -633,7 +993,20 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
       },
       { decorations: (v) => v.decorations },
     );
-    return { currentStatementFrameExtension, activeLineHighlighter };
+    const codeBlockDecorationsExtension = createCodeBlockDecorationsExtension({
+      EditorView,
+      ViewPlugin,
+      Decoration,
+      getCodeBlocks: (state) => {
+        statementBoundariesForState(state);
+        return cache.value?.doc === state.doc ? cache.value.codeBlocks : [];
+      },
+      shouldRefresh(update) {
+        const refreshEffect = codeMirrorRuntime.statementBoundariesRefreshEffect;
+        return !!refreshEffect && update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(refreshEffect)));
+      },
+    });
+    return { currentStatementFrameExtension, activeLineHighlighter, codeBlockDecorationsExtension };
   }
   return {
     createViewDecorations,

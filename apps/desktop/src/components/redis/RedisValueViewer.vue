@@ -5,7 +5,7 @@ import type { CalendarDateTime } from "@internationalized/date";
 import { useI18n } from "vue-i18n";
 import { onClickOutside } from "@vueuse/core";
 import { DynamicScroller, DynamicScrollerItem, RecycleScroller } from "vue-virtual-scroller";
-import { ChevronDown, Copy, ClipboardCopy, Eye, Trash2, Save, Plus, Loader2, Pencil, WrapText, ArrowUp, ArrowDown, ArrowUpDown, Search, Pause, X, FileArchive, Download } from "@lucide/vue";
+import { ChevronDown, Copy, ClipboardCopy, Eye, Trash2, Save, Plus, Loader2, Pencil, WrapText, ArrowUp, ArrowDown, ArrowUpDown, Search, Pause, X, FileArchive, Download, TerminalSquare } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -70,6 +70,8 @@ import {
   type RedisValueCodec,
   type RedisValueFormat,
 } from "@/lib/redis/redisValuePresentation";
+import { buildRedisKeyCsv, buildRedisKeyJson, fetchFullRedisValue, isRedisExportAbort, REDIS_FULL_EXPORT_MAX_ITEMS, RedisExportLimitError, redisExportFileNameSuffix, redisPagedItemCount, type RedisExportScope, type RedisExportSummary } from "@/lib/redis/redisExport";
+import { saveTextFile } from "@/lib/export/saveTextFile";
 import { decompressRedisValue, decodeBase64RedisValue, decodePickle, decodeProtobuf, isGzipMagic, type RedisDecompressAlgorithm } from "@/lib/redis/codec";
 import { nextRedisSearchMatchIndex, REDIS_VALUE_SEARCH_MATCH_LIMIT, redisValueSearchStatus } from "@/lib/redis/redisValueSearch";
 import TextContentSearchBar from "@/components/common/TextContentSearchBar.vue";
@@ -103,7 +105,12 @@ const redisExpiryTransport = {
   setExpireAt: api.redisSetExpireAt,
 };
 
-const emit = defineEmits<{ deleted: [keyRaw: string]; loaded: [value: RedisValue]; renamed: [oldKeyRaw: string, newKeyRaw: string, newKeyDisplay: string] }>();
+const emit = defineEmits<{
+  deleted: [keyRaw: string];
+  loaded: [value: RedisValue];
+  renamed: [oldKeyRaw: string, newKeyRaw: string, newKeyDisplay: string];
+  queryCollection: [keyRaw: string, kind: "list" | "zset"];
+}>();
 
 const REDIS_JSON_WRAP_STORAGE_KEY = "dbx-redis-json-word-wrap";
 const REDIS_JSON_UNICODE_MODE_STORAGE_KEY = "dbx-redis-json-unicode-mode";
@@ -119,6 +126,14 @@ const HASH_EAGER_DETAIL_BASE64_LIMIT = Math.ceil((64 * 1024) / 3) * 4;
 const REDIS_STREAM_MIN_ROW_HEIGHT = 96;
 const data = ref<RedisValue | null>(null);
 const loading = ref(false);
+const showExportDialog = ref(false);
+const exportFormat = ref<"json" | "csv">("json");
+const exportScope = ref<RedisExportScope>("loaded");
+/** Items read so far by a running full-value export; null while idle. */
+const exportProgress = ref<number | null>(null);
+/** True from the click until the file is saved, so a second click cannot start another export. */
+const exporting = ref(false);
+let exportAbortController: AbortController | null = null;
 /** The last failed read. Without it a failed first read leaves the panel empty. */
 const loadError = ref("");
 const downloadingLargeValue = ref(false);
@@ -135,6 +150,7 @@ const streamTab = ref<"entries" | "groups">("entries");
 const streamEntries = ref<RedisStreamEntry[]>([]);
 const streamEntriesCursor = ref<string | undefined>();
 const streamEntriesLoadingMore = ref(false);
+const streamNewestFirst = ref(false);
 const streamGroups = ref<RedisStreamGroup[]>([]);
 const streamGroupsLoaded = ref(false);
 const streamGroupsLoading = ref(false);
@@ -559,6 +575,14 @@ interface RedisDecodedDetail {
   value: unknown;
 }
 
+// A PHP string may wrap a JSON container. Keep the original string for other views and editing.
+function phpDetailForView(detail: RedisDecodedDetail, view: RedisValueFormat): RedisDecodedDetail {
+  if (view !== "json" || typeof detail.value !== "string") return detail;
+  const text = detail.value.trimStart();
+  if (!text.startsWith("{") && !text.startsWith("[")) return detail;
+  return parseRedisJsonDetail(text) ?? detail;
+}
+
 /** Structured codec results are pre-computed by formatRedisMemberDetail; just route by codec. */
 const activeStructuredStringDetail = computed<RedisDecodedDetail | null>(() => {
   const detail = stringValueDetail.value;
@@ -566,7 +590,7 @@ const activeStructuredStringDetail = computed<RedisDecodedDetail | null>(() => {
   if (!detail || !isStructuredCodec(codec)) return null;
   if (codec === "pickle" && stringBlob.value) return detail.pickle ?? decodePickle(decodeRedisBlob(stringBlob.value));
   if (codec === "msgpack" && detail.msgpack) return detail.msgpack;
-  if (codec === "phpserialize" && detail.phpSerialized) return detail.phpSerialized;
+  if (codec === "phpserialize" && detail.phpSerialized) return phpDetailForView(detail.phpSerialized, stringValueView.value);
   if (codec === "javaserialize" && detail.javaSerialized) return detail.javaSerialized;
   // Protobuf is schema-less and false-positives on arbitrary bytes, so it is
   // decoded lazily here instead of being pre-computed by formatRedisMemberDetail.
@@ -580,7 +604,7 @@ const activeStructuredMemberDetail = computed<RedisDecodedDetail | null>(() => {
   if (!isStructuredCodec(codec)) return null;
   if (codec === "pickle" && isRedisBlob(selectedMemberRaw.value)) return detail.pickle ?? decodePickle(decodeRedisBlob(selectedMemberRaw.value));
   if (codec === "msgpack" && detail.msgpack) return detail.msgpack;
-  if (codec === "phpserialize" && detail.phpSerialized) return detail.phpSerialized;
+  if (codec === "phpserialize" && detail.phpSerialized) return phpDetailForView(detail.phpSerialized, memberValueView.value);
   if (codec === "javaserialize" && detail.javaSerialized) return detail.javaSerialized;
   if (codec === "protobuf" && isRedisBlob(selectedMemberRaw.value)) return decodeProtobuf(decodeRedisBlob(selectedMemberRaw.value));
   return null;
@@ -753,32 +777,47 @@ const largeStringPreviewHint = computed(() => {
   return t("redis.largeStringPreviewHintUnknown", { loaded: formatBytes(loaded) });
 });
 
-function redisDownloadFileName(keyDisplay: string, encoding: RedisBlob["encoding"]): string {
+function redisDownloadFileName(keyDisplay: string, extension: "txt" | "bin" | "json"): string {
   const safe =
     keyDisplay
       .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
       .trim()
       .slice(0, 120) || "redis-value";
-  return `${safe}.${encoding === "utf8" ? "txt" : "bin"}`;
+  return `${safe}.${extension}`;
 }
 
-async function downloadLargeValue() {
+async function downloadLargeValue(format: "raw" | "json") {
   if (downloadingLargeValue.value || !isStringValueTruncated.value) return;
+  const keyDisplay = props.keyDisplay;
   downloadingLargeValue.value = true;
   try {
     const blob = await api.redisGetRawValue(props.connectionId, props.db, props.keyRaw);
-    const bytes = decodeRedisBlob(blob);
-    const filename = redisDownloadFileName(props.keyDisplay, blob.encoding);
+    let bytes: Uint8Array;
+    let extension: "txt" | "bin" | "json";
+    if (format === "json") {
+      const json = parseRedisJsonDetail(redisBlobText(blob));
+      if (!json || !isRedisJsonContainerValue(json.value)) {
+        toast(t("redis.downloadValueNotJson"), 4000);
+        return;
+      }
+      bytes = new TextEncoder().encode(json.formattedText);
+      extension = "json";
+    } else {
+      bytes = decodeRedisBlob(blob);
+      extension = blob.encoding === "utf8" ? "txt" : "bin";
+    }
+    const filename = redisDownloadFileName(keyDisplay, extension);
     if (isTauriRuntime()) {
       const [{ save }, { writeFile }] = await Promise.all([import("@tauri-apps/plugin-dialog"), import("@tauri-apps/plugin-fs")]);
-      const extension = blob.encoding === "utf8" ? "txt" : "bin";
-      const path = await save({ defaultPath: filename, filters: [{ name: t(blob.encoding === "utf8" ? "redis.downloadValueTextFileType" : "redis.downloadValueFileType"), extensions: [extension] }] });
+      const filterName = extension === "json" ? "JSON" : t(extension === "txt" ? "redis.downloadValueTextFileType" : "redis.downloadValueFileType");
+      const path = await save({ defaultPath: filename, filters: [{ name: filterName, extensions: [extension] }] });
       if (path) {
         await writeFile(path, bytes);
         toast(t("redis.downloadValueSuccess"), 2500);
       }
     } else {
-      const url = URL.createObjectURL(new Blob([bytes.slice().buffer as ArrayBuffer], { type: blob.encoding === "utf8" ? "text/plain;charset=utf-8" : "application/octet-stream" }));
+      const type = extension === "json" ? "application/json" : extension === "txt" ? "text/plain;charset=utf-8" : "application/octet-stream";
+      const url = URL.createObjectURL(new Blob([bytes.slice().buffer as ArrayBuffer], { type }));
       const anchor = document.createElement("a");
       anchor.href = url;
       anchor.download = filename;
@@ -798,6 +837,7 @@ const streamRows = computed<RedisStreamRow[]>(() => {
     id: `${index}:${entry.id}`,
     index,
     entry,
+    timestamp: streamEntryTimestamp(entry.id),
   }));
 });
 
@@ -1009,7 +1049,19 @@ let zsetResizeStartWidth = 0;
 function shouldPauseAutoValueRefresh(): boolean {
   const loadedPageSize = data.value ? redisValueCollectionItems(data.value).length : 0;
   const hasExpandedCollectionPage = collectionItems.value.length > loadedPageSize;
-  return showMemberDetail.value || editingZsetMemberKey.value !== null || showHashFieldTtlDialog.value || valueSearchOpen.value || Boolean(collectionSearchQuery.value.trim()) || Boolean(activeCollectionSearchQuery.value) || searchLoading.value || loadingMore.value || hasExpandedCollectionPage;
+  return (
+    showExportDialog.value ||
+    exporting.value ||
+    showMemberDetail.value ||
+    editingZsetMemberKey.value !== null ||
+    showHashFieldTtlDialog.value ||
+    valueSearchOpen.value ||
+    Boolean(collectionSearchQuery.value.trim()) ||
+    Boolean(activeCollectionSearchQuery.value) ||
+    searchLoading.value ||
+    loadingMore.value ||
+    hasExpandedCollectionPage
+  );
 }
 
 const connectionStore = getActivePinia() ? useConnectionStore() : undefined;
@@ -1035,6 +1087,7 @@ type RedisStreamRow = {
   id: string;
   index: number;
   entry: RedisStreamEntry;
+  timestamp: number | undefined;
 };
 
 function replaceStreamEntries(value: RedisValue) {
@@ -1086,6 +1139,18 @@ function resetStreamMonitoring() {
   streamGroupsError.value = "";
 }
 
+async function toggleStreamOrder() {
+  if (redisKind.value !== "stream" || loading.value || streamEntriesLoadingMore.value || refreshingValue.value) return;
+  const previous = streamNewestFirst.value;
+  streamNewestFirst.value = !previous;
+  try {
+    if (!(await load({ notifyParent: false }))) streamNewestFirst.value = previous;
+  } catch (error) {
+    streamNewestFirst.value = previous;
+    toast(errorMessage(error), 3000);
+  }
+}
+
 async function loadMoreStreamEntries() {
   const cursor = streamEntriesCursor.value;
   if (redisKind.value !== "stream" || !cursor || loading.value || streamEntriesLoadingMore.value) return;
@@ -1093,7 +1158,7 @@ async function loadMoreStreamEntries() {
   const requestId = ++streamEntriesRequestId;
   streamEntriesLoadingMore.value = true;
   try {
-    const page = await api.redisGetStreamEntries(props.connectionId, props.db, props.keyRaw, cursor);
+    const page = streamNewestFirst.value ? await api.redisGetStreamEntries(props.connectionId, props.db, props.keyRaw, cursor, true) : await api.redisGetStreamEntries(props.connectionId, props.db, props.keyRaw, cursor);
     if (requestId !== streamEntriesRequestId || redisKind.value !== "stream" || streamEntriesCursor.value !== cursor) return;
 
     streamEntries.value = [...streamEntries.value, ...page.entries];
@@ -1315,8 +1380,15 @@ function formatStreamDurationTitle(value: number | string | undefined): string {
 }
 
 function formatStreamDateTime(timestamp: number): string {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return "-";
+  if (!Number.isFinite(timestamp) || timestamp < 0 || timestamp > 8_640_000_000_000_000) return "-";
   return streamDateTimeFormatter.value.format(new Date(timestamp));
+}
+
+function streamEntryTimestamp(id: string): number | undefined {
+  const milliseconds = /^(\d+)-\d+$/.exec(id)?.[1];
+  if (milliseconds === undefined) return;
+  const timestamp = Number(milliseconds);
+  if (Number.isSafeInteger(timestamp) && timestamp <= 8_640_000_000_000_000) return timestamp;
 }
 
 function formatStreamLastDelivery(value: number | string | undefined): string {
@@ -1816,6 +1888,10 @@ async function load(options: { background?: boolean; notifyParent?: boolean; pre
   try {
     let loadedValue = await api.redisGetValue(loadScope.connectionId, loadScope.db, loadScope.keyRaw, loadScope.previewLimitBytes);
     if (requestId !== loadRequestId || !redisValueViewerIsActive || (options.shouldApply && !options.shouldApply())) return false;
+    if (loadedValue.data.kind === "stream" && streamNewestFirst.value) {
+      const page = await api.redisGetStreamEntries(loadScope.connectionId, loadScope.db, loadScope.keyRaw, undefined, true);
+      loadedValue = { ...loadedValue, data: { ...loadedValue.data, entries: page.entries, next_cursor: page.next_cursor } };
+    }
     if (loadedValue.data.kind === "zset" && zsetSortDir.value === "desc") {
       const sortedPage = await collectionSearchController.readPage({ ...loadScope, kind: "zset", sortDirection: "desc" }, 0, "", () => requestId === loadRequestId && (!options.shouldApply || options.shouldApply()));
       if (!sortedPage) return false;
@@ -2029,6 +2105,135 @@ async function applyDeleteKey() {
 function requestDeleteKey() {
   pendingDelete.value = { kind: "key" };
   showDeleteConfirm.value = true;
+}
+
+/** What the viewer holds for a paged key: browse pages only, so an active search filter never shrinks the export. */
+const exportLoadedState = computed(() => {
+  const value = data.value;
+  if (!value) return undefined;
+  const kind = value.data.kind;
+  if (kind === "hash" || kind === "list" || kind === "set" || kind === "zset") {
+    const searching = Boolean(activeCollectionSearchQuery.value);
+    const snapshot = searching ? collectionBrowseSnapshot : undefined;
+    const loaded = snapshot ? snapshot.items.length : collectionItems.value.length;
+    const cursor = snapshot ? snapshot.cursor : scanCursor.value;
+    return { loaded, total: value.data.total, hasMore: cursor != null && cursor > 0, searching };
+  }
+  if (kind === "stream") {
+    return { loaded: streamEntries.value.length, total: value.data.total, hasMore: streamEntriesCursor.value != null, searching: false };
+  }
+  return undefined;
+});
+const exportHasUnloadedItems = computed(() => Boolean(exportLoadedState.value?.hasMore));
+const exportFullBlocked = computed(() => (exportLoadedState.value?.total ?? 0) > REDIS_FULL_EXPORT_MAX_ITEMS);
+const exportHint = computed(() => {
+  const state = exportLoadedState.value;
+  if (!state) return "";
+  const lines: string[] = [];
+  if (state.hasMore && exportScope.value === "full") {
+    lines.push(t("redis.export.fullHint", { max: REDIS_FULL_EXPORT_MAX_ITEMS.toLocaleString() }));
+  } else if (state.hasMore) {
+    lines.push(state.total != null ? t("redis.export.partialHint", { loaded: state.loaded.toLocaleString(), total: state.total.toLocaleString() }) : t("redis.export.partialHintNoTotal", { loaded: state.loaded.toLocaleString() }));
+    if (exportFullBlocked.value) lines.push(t("redis.export.fullTooLarge", { total: (state.total ?? 0).toLocaleString(), max: REDIS_FULL_EXPORT_MAX_ITEMS.toLocaleString() }));
+  }
+  if (state.searching) lines.push(t("redis.export.searchIgnored"));
+  return lines.join(" ");
+});
+
+function openExportDialog() {
+  if (!data.value || isStringValueTruncated.value) return;
+  exportFormat.value = "json";
+  exportScope.value = "loaded";
+  showExportDialog.value = true;
+}
+
+function cancelExport() {
+  exportAbortController?.abort();
+}
+
+function handleExportDialogOpenChange(open: boolean) {
+  if (!open) cancelExport();
+  showExportDialog.value = open;
+}
+
+function buildExportFileName(format: "json" | "csv", summary?: RedisExportSummary): string {
+  const connName = connectionStore?.getConfig(props.connectionId)?.name?.trim() || props.connectionId;
+  // eslint-disable-next-line no-control-regex -- control characters are invalid in file names
+  const unsafeFileNameChars = /[<>:"/\\|?*\u0000-\u001f]+/g;
+  const safeConn = connName.replace(unsafeFileNameChars, "_").slice(0, 40) || "redis";
+  const safeKey = (props.keyDisplay || "key").replace(unsafeFileNameChars, "_").slice(0, 60);
+  return `${safeConn}-db${props.db}-${safeKey}${redisExportFileNameSuffix(summary)}.${format}`;
+}
+
+function snapshotLoadedRedisValue(value: RedisValue): RedisValue {
+  const data = value.data;
+  const { items, cursor } = collectionBrowseSnapshot ?? { items: collectionItems.value, cursor: scanCursor.value };
+  switch (data.kind) {
+    case "hash":
+      return { ...value, data: { ...data, items: items as RedisHashItem[], scan_cursor: cursor } };
+    case "list":
+      return { ...value, data: { ...data, items: items as RedisListItem[], scan_cursor: cursor } };
+    case "set":
+      return { ...value, data: { ...data, items: items as RedisSetItem[], scan_cursor: cursor } };
+    case "zset":
+      return { ...value, data: { ...data, items: items as RedisZsetItem[], scan_cursor: cursor } };
+    case "stream":
+      return { ...value, data: { ...data, entries: streamEntries.value, next_cursor: streamEntriesCursor.value } };
+    default:
+      return value;
+  }
+}
+
+function fetchFullExportValue(value: RedisValue, signal: AbortSignal): Promise<RedisValue> {
+  const { connectionId, db, keyRaw } = props;
+  const sortDirection = zsetSortDir.value;
+  const newestFirst = streamNewestFirst.value;
+  return fetchFullRedisValue(
+    value,
+    {
+      collectionPage: (kind, cursor, count) => api.redisLoadMore(connectionId, db, keyRaw, kind, cursor, count, undefined, kind === "zset" ? sortDirection : undefined),
+      streamPage: (cursor) => (newestFirst ? api.redisGetStreamEntries(connectionId, db, keyRaw, cursor, true) : api.redisGetStreamEntries(connectionId, db, keyRaw, cursor)),
+    },
+    { signal, onProgress: (count) => (exportProgress.value = count) },
+  );
+}
+
+async function runExport() {
+  if (loading.value || exporting.value || !data.value || isStringValueTruncated.value) return;
+  const format = exportFormat.value;
+  const loadedState = exportLoadedState.value;
+  const scope: RedisExportScope = loadedState?.hasMore ? exportScope.value : "loaded";
+  if (scope === "full" && exportFullBlocked.value) return;
+  const controller = new AbortController();
+  exportAbortController = controller;
+  exporting.value = true;
+  try {
+    let value: RedisValue;
+    let summary: RedisExportSummary | undefined;
+    if (scope === "full") {
+      exportProgress.value = 0;
+      value = await fetchFullExportValue(data.value, controller.signal);
+      summary = { scope, complete: true, exported: redisPagedItemCount(value) ?? 0, total: loadedState?.total };
+    } else {
+      value = snapshotLoadedRedisValue(data.value);
+      if (loadedState) summary = { scope, complete: !loadedState.hasMore, exported: loadedState.loaded, total: loadedState.total };
+    }
+    const body = format === "csv" ? buildRedisKeyCsv(value) : buildRedisKeyJson(value, summary);
+    const saved = await saveTextFile(body, buildExportFileName(format, summary), format === "csv" ? "CSV" : "JSON", format, { operation: "redis-key-export" });
+    if (!saved || controller.signal.aborted) return;
+    toast(t("redis.export.success"), 2500);
+    showExportDialog.value = false;
+  } catch (error) {
+    if (isRedisExportAbort(error)) toast(t("redis.export.cancelled"), 2500);
+    else if (error instanceof RedisExportLimitError) toast(t("redis.export.fullLimitExceeded", { max: error.maxItems.toLocaleString() }), 5000);
+    else toast(errorMessage(error), 4000);
+  } finally {
+    if (exportAbortController === controller) {
+      exportAbortController = null;
+      exportProgress.value = null;
+      exporting.value = false;
+    }
+  }
 }
 
 function openRenameKeyDialog() {
@@ -3000,6 +3205,8 @@ watch(
     valueViewerSearchActive.value = false;
     resetStreamEntries();
     resetStreamMonitoring();
+    cancelExport();
+    showExportDialog.value = false;
   },
 );
 
@@ -3010,6 +3217,10 @@ watch(
     if (redisValueViewerIsActive && !hasUnsavedRedisDraft.value) void loadForDisplay();
   },
 );
+
+watch(isStringValueTruncated, (truncated) => {
+  if (truncated) showExportDialog.value = false;
+});
 
 watch(streamTab, (tab) => {
   if (tab === "groups" && redisKind.value === "stream") void loadStreamGroups();
@@ -3063,6 +3274,7 @@ onDeactivated(() => {
 });
 onBeforeUnmount(() => {
   loadRequestId++;
+  cancelExport();
   collectionSearchController.dispose();
   window.removeEventListener("pointerdown", handleValueViewerPointerDown, true);
   document.removeEventListener("visibilitychange", handleDocumentVisibilityChange);
@@ -3111,6 +3323,19 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
       <div class="shrink-0 border-b bg-background">
         <div class="flex h-9 items-center gap-2 px-4">
           <span class="dbx-editor-font-family min-w-0 flex-1 truncate text-sm font-semibold">{{ formatValue(data.key_display) }}</span>
+          <Button
+            v-if="data.data.kind === 'list' || data.data.kind === 'zset'"
+            variant="ghost"
+            size="icon"
+            class="h-7 w-7 shrink-0"
+            :disabled="hasUnsavedRedisDraft || editingTtl"
+            :title="t('redis.runCollectionInNewQuery')"
+            :aria-label="t('redis.runCollectionInNewQuery')"
+            data-redis-key-query
+            @click="emit('queryCollection', data.key_raw, data.data.kind)"
+          >
+            <TerminalSquare class="h-3.5 w-3.5" />
+          </Button>
           <AutoRefreshControl
             :enabled="autoRefreshEnabled"
             :interval-seconds="autoRefreshIntervalSeconds"
@@ -3131,6 +3356,17 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
           /></Button>
           <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0" :disabled="isStringValueTruncated" :title="isStringValueTruncated ? t('redis.largeStringPreviewActionUnavailable') : t('redis.copyInsertStatement')" :aria-label="t('redis.copyInsertStatement')" @click="copyInsertStatement"
             ><ClipboardCopy class="h-3.5 w-3.5"
+          /></Button>
+          <Button
+            v-if="!isStringValueTruncated"
+            variant="ghost"
+            size="icon"
+            class="h-7 w-7 shrink-0"
+            :title="t(exportHasUnloadedItems ? 'redis.export.buttonPartial' : 'redis.export.button')"
+            :aria-label="t(exportHasUnloadedItems ? 'redis.export.buttonPartial' : 'redis.export.button')"
+            data-redis-export-open
+            @click="openExportDialog"
+            ><Download class="h-3.5 w-3.5"
           /></Button>
           <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0" :title="t('redis.renameKey')" :aria-label="t('redis.renameKey')" @click="openRenameKeyDialog"><Pencil class="h-3.5 w-3.5" /></Button>
           <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0 text-destructive" @click="requestDeleteKey"><Trash2 class="h-3.5 w-3.5" /></Button>
@@ -3215,7 +3451,10 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
           <Badge v-if="stringValueDetectionLabel" variant="outline" class="shrink-0 text-xs text-muted-foreground" :title="t('redis.detectedBadgeTitle')" :aria-label="t('redis.detectedBadgeTitle')">{{ stringValueDetectionLabel }}</Badge>
           <FileArchive v-if="!isStringValueTruncated && stringGzipBadge && stringValueCodec === 'none'" class="h-3.5 w-3.5 shrink-0 text-muted-foreground" :title="t('redis.gzipBadgeTitle')" :aria-label="t('redis.gzipBadgeTitle')" />
           <span class="flex-1" />
-          <label v-if="!stringPluginCodecView && (isTextRedisFormat(stringValueView) || activeStructuredStringDetail || isDecompressCodec(stringValueCodec))" class="flex items-center gap-1.5 text-muted-foreground">
+          <!-- Issue #14653: keep the toggle on one line. Without shrink-0 the label is the only
+               shrinkable item in this row and gets squeezed to min-content (one CJK glyph per
+               line), overflowing over the 视图 row; the codec strip already scrolls itself. -->
+          <label v-if="!stringPluginCodecView && (isTextRedisFormat(stringValueView) || activeStructuredStringDetail || isDecompressCodec(stringValueCodec))" class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
             <WrapText class="h-3.5 w-3.5" />
             {{ t("redis.wordWrap") }}
             <Switch size="sm" :model-value="redisJsonWordWrap" @update:model-value="setRedisJsonWordWrap(Boolean($event))" />
@@ -3351,13 +3590,16 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
           </template>
         </div>
         <pre v-else class="dbx-editor-font-family min-h-0 w-full min-w-0 max-w-full flex-1 overflow-auto bg-background p-4 text-sm leading-6" :class="detailTextClass(stringValueView)">{{ detailTextForFormat(stringValueDetail, stringValueView) }}</pre>
-        <div v-if="isStringValueTruncated" data-redis-large-string-preview class="flex shrink-0 items-center gap-2 border-t bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
+        <div v-if="isStringValueTruncated" data-redis-large-string-preview class="flex shrink-0 flex-wrap items-center gap-2 border-t bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
           <Eye class="h-3.5 w-3.5 shrink-0" />
           <span class="min-w-0 flex-1">{{ largeStringPreviewHint }}</span>
-          <Button variant="outline" size="sm" class="h-7 shrink-0" :disabled="downloadingLargeValue" :title="t('redis.downloadValue')" :aria-label="t('redis.downloadValue')" @click="downloadLargeValue">
+          <Button variant="outline" size="sm" class="h-7 shrink-0" :disabled="downloadingLargeValue" :title="t('redis.downloadValue')" :aria-label="t('redis.downloadValue')" @click="downloadLargeValue('raw')">
             <Loader2 v-if="downloadingLargeValue" class="mr-1 h-3 w-3 animate-spin" />
             <Download v-else class="mr-1 h-3 w-3" />
             {{ t("redis.downloadValue") }}
+          </Button>
+          <Button v-if="isStringLikeKind && stringBlob?.encoding === 'utf8'" variant="outline" size="sm" class="h-7 shrink-0" :disabled="downloadingLargeValue" @click="downloadLargeValue('json')">
+            {{ t("redis.downloadValueJson") }}
           </Button>
         </div>
         <div v-else-if="isBinaryStringValue" class="px-4 py-2 border-t text-xs text-muted-foreground shrink-0">
@@ -3387,7 +3629,8 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
             <Button variant="ghost" size="sm" class="h-6 shrink-0 rounded-[5px] px-2 text-xs" :class="{ 'bg-background shadow-sm': !redisJsonDecoded }" @click="setRedisJsonUnicodeMode('raw')">{{ t("redis.jsonViewRaw") }}</Button>
             <Button variant="ghost" size="sm" class="h-6 shrink-0 rounded-[5px] px-2 text-xs" :class="{ 'bg-background shadow-sm': redisJsonDecoded }" @click="setRedisJsonUnicodeMode('decoded')">{{ t("redis.jsonViewDecoded") }}</Button>
           </div>
-          <label class="flex items-center gap-1.5 text-muted-foreground">
+          <!-- Issue #14653: same one-line contract as the codec row toggle. -->
+          <label class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
             <WrapText class="h-3.5 w-3.5" />
             {{ t("redis.wordWrap") }}
             <Switch size="sm" :model-value="redisJsonWordWrap" @update:model-value="setRedisJsonWordWrap(Boolean($event))" />
@@ -3679,6 +3922,20 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
                 {{ t("redis.consumerGroups") }}
               </TabsTrigger>
             </TabsList>
+            <Button
+              v-if="streamTab === 'entries'"
+              data-redis-stream-sort
+              variant="ghost"
+              size="sm"
+              class="ml-auto h-7 shrink-0 self-center gap-1 px-2 text-xs"
+              :disabled="loading || streamEntriesLoadingMore || refreshingValue"
+              :title="t(streamNewestFirst ? 'grid.sortAscending' : 'grid.sortDescending')"
+              @click="toggleStreamOrder"
+            >
+              <ArrowDown v-if="streamNewestFirst" class="h-3 w-3" />
+              <ArrowUp v-else class="h-3 w-3" />
+              {{ t(streamNewestFirst ? "mqMessages.newestFirst" : "mqMessages.oldestFirst") }}
+            </Button>
             <template v-if="streamTab === 'groups' && selectedStreamGroup">
               <span class="mx-1 h-4 w-px shrink-0 self-center bg-border" aria-hidden="true" />
               <button
@@ -3702,7 +3959,10 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
               <template #default="{ item: row, active }">
                 <DynamicScrollerItem :item="row" :active="active" :size-dependencies="[streamFieldCount(row)]" :data-index="row.index">
                   <div data-redis-stream-entry class="dbx-editor-font-family px-4 py-2 border-b text-sm hover:bg-accent/50">
-                    <div class="mb-1 text-xs text-muted-foreground">{{ row.entry.id }}</div>
+                    <div class="mb-1 flex items-baseline gap-2 whitespace-nowrap text-xs text-muted-foreground">
+                      <span class="truncate" :title="row.entry.id">{{ row.entry.id }}</span>
+                      <time v-if="row.timestamp !== undefined" class="min-w-0 truncate tabular-nums" :title="t('redis.streamEntryTime')">{{ formatStreamDateTime(row.timestamp) }}</time>
+                    </div>
                     <div
                       v-for="(field, fieldIndex) in row.entry.fields"
                       :key="`${row.id}:${field.field}:${fieldIndex}`"
@@ -3953,6 +4213,49 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
 
     <DangerConfirmDialog v-model:open="showDeleteConfirm" :message="t('dangerDialog.deleteMessage')" :details-text="deleteDetailsText" :sql="deleteSql" :confirm-label="t('dangerDialog.deleteConfirm')" @confirm="confirmDelete" />
 
+    <Dialog :open="showExportDialog" @update:open="handleExportDialogOpenChange">
+      <DialogContent class="sm:max-w-[420px]">
+        <DialogHeader>
+          <DialogTitle>{{ t("redis.export.title") }}</DialogTitle>
+        </DialogHeader>
+        <div class="grid gap-3 text-xs">
+          <div class="grid gap-1.5">
+            <span class="font-medium">{{ t("redis.export.format") }}</span>
+            <Select v-model="exportFormat" :disabled="exporting">
+              <SelectTrigger class="h-8 w-full text-xs" :aria-label="t('redis.export.format')" data-redis-export-format>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="json">{{ t("redis.export.formatJson") }}</SelectItem>
+                <SelectItem value="csv">{{ t("redis.export.formatCsv") }}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div v-if="exportHasUnloadedItems" class="grid gap-1.5">
+            <span class="font-medium">{{ t("redis.export.scope") }}</span>
+            <Select v-model="exportScope" :disabled="exporting">
+              <SelectTrigger class="h-8 w-full text-xs" :aria-label="t('redis.export.scope')" data-redis-export-scope>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="loaded">{{ t("redis.export.scopeLoaded", { loaded: (exportLoadedState?.loaded ?? 0).toLocaleString() }) }}</SelectItem>
+                <SelectItem value="full" :disabled="exportFullBlocked">{{ t("redis.export.scopeFull") }}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <p v-if="exportHint" class="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 leading-relaxed text-muted-foreground" data-redis-export-hint>{{ exportHint }}</p>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" @click="exporting ? cancelExport() : handleExportDialogOpenChange(false)">{{ t("dangerDialog.cancel") }}</Button>
+          <Button data-redis-export-apply :disabled="loading || exporting || isStringValueTruncated || (exportHasUnloadedItems && exportScope === 'full' && exportFullBlocked)" @click="runExport">
+            <Loader2 v-if="exporting" class="h-4 w-4 mr-1 animate-spin" />
+            <Download v-else class="h-4 w-4 mr-1" />
+            {{ exportProgress !== null ? t("redis.export.progress", { count: (exportProgress ?? 0).toLocaleString() }) : t("redis.export.apply") }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
     <Dialog :open="showRenameKeyDialog" @update:open="handleRenameKeyDialogOpenChange">
       <DialogContent class="sm:max-w-md" :show-close-button="!renamingKey" :style="editorFontFamilyStyle">
         <DialogHeader>
@@ -4080,7 +4383,8 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
               <Button variant="ghost" size="sm" class="h-6 shrink-0 rounded-[5px] px-2 text-xs" :class="{ 'bg-background shadow-sm': memberPluginCodecView }" :disabled="hasUnsavedRedisDraft" @click="memberPluginCodecView = true">{{ t("redis.pluginCodecLabel") }}</Button>
             </RedisHorizontalScrollbar>
             <span class="flex-1" />
-            <label v-if="!memberPluginCodecView && (isTextRedisFormat(memberValueView) || activeStructuredMemberDetail || isDecompressCodec(memberValueCodec))" class="flex items-center gap-1.5 text-muted-foreground">
+            <!-- Issue #14653: the member dialog narrows with the viewport, same one-line contract. -->
+            <label v-if="!memberPluginCodecView && (isTextRedisFormat(memberValueView) || activeStructuredMemberDetail || isDecompressCodec(memberValueCodec))" class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
               <WrapText class="h-3.5 w-3.5" />
               {{ t("redis.wordWrap") }}
               <Switch size="sm" :model-value="redisJsonWordWrap" @update:model-value="setRedisJsonWordWrap(Boolean($event))" />

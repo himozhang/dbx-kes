@@ -474,6 +474,7 @@ mod tests {
             rename_candidates: Vec::new(),
             rollback_graph: None,
             compatibility_warnings: Vec::new(),
+            version_compatibility_warnings: Vec::new(),
             permission_diffs: Vec::new(),
             permission_sync_sql: None,
             dependency_graph: None,
@@ -500,6 +501,7 @@ mod tests {
                         target: json!("Bobby"),
                     }],
                 }],
+                ignored_only_count: 0,
             },
             sync_statements: vec![
                 "INSERT INTO \"public\".\"users\" (\"id\", \"name\") VALUES (1, 'Ada');".to_string(),

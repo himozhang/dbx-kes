@@ -165,7 +165,7 @@ export function activeTabSidebarTarget(tab: QueryTab | undefined | null): Active
   }
 
   if (tab.mode === "mqtt") {
-    return { type: "mqtt-topic", connectionId: tab.connectionId };
+    return tab.connectionId ? { type: "connection", connectionId: tab.connectionId } : null;
   }
 
   if (tab.mode === "data") {
@@ -458,11 +458,11 @@ export class ActiveTabSidebarRevealTracker {
 // nearest is used for passive auto-selection; smart keeps context for the existing toolbar action.
 export type SidebarNodeScrollAlign = "nearest" | "top" | "smart" | "center";
 
-export function scrollTopForSidebarNode(options: { index: number; currentScrollTop: number; viewportHeight: number; scrollHeight?: number; rowHeight?: number; topOcclusionHeight?: number; align?: SidebarNodeScrollAlign }): number {
+export function scrollTopForSidebarNode(options: { index: number; currentScrollTop: number; viewportHeight: number; scrollHeight?: number; rowTop?: number; rowHeight?: number; topOcclusionHeight?: number; align?: SidebarNodeScrollAlign }): number {
   const rowHeight = options.rowHeight ?? SIDEBAR_TREE_ROW_HEIGHT;
   if (options.index < 0 || options.viewportHeight <= 0) return options.currentScrollTop;
 
-  const rowTop = options.index * rowHeight;
+  const rowTop = options.rowTop ?? options.index * rowHeight;
   const rowBottom = rowTop + rowHeight;
   const topOcclusionHeight = options.topOcclusionHeight ?? 0;
   const maxScrollTop = options.scrollHeight == null ? Number.POSITIVE_INFINITY : Math.max(0, options.scrollHeight - options.viewportHeight);
@@ -495,15 +495,15 @@ export function findNodePathForActiveTab(tab: QueryTab | undefined | null, treeN
 }
 
 export function findNodePathForTarget(target: ActiveTabSidebarTarget, treeNodes: readonly TreeNode[]): TreeNode[] | null {
-  return findPath(treeNodes, (node) => matchesTarget(node, target));
+  return findSidebarNodePath(treeNodes, (node) => matchesTarget(node, target));
 }
 
-function findPath(nodes: readonly TreeNode[], predicate: (node: TreeNode) => boolean, path: TreeNode[] = []): TreeNode[] | null {
+export function findSidebarNodePath(nodes: readonly TreeNode[], predicate: (node: TreeNode) => boolean, path: TreeNode[] = []): TreeNode[] | null {
   for (const node of nodes) {
     const currentPath = [...path, node];
     if (predicate(node)) return currentPath;
     if (node.children) {
-      const result = findPath(node.children, predicate, currentPath);
+      const result = findSidebarNodePath(node.children, predicate, currentPath);
       if (result) return result;
     }
   }

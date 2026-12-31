@@ -9,6 +9,9 @@ require (
 )
 
 require (
+	github.com/emmansun/gmsm v0.29.8 // indirect
 	github.com/kr/fs v0.1.0 // indirect
-	golang.org/x/sys v0.15.0 // indirect
+	golang.org/x/sys v0.30.0 // indirect
 )
+
+replace gitea.com/kingbase/gokb => ./third_party/gokb

@@ -38,8 +38,16 @@ export function selectedConnectionGroupDeleteTargets(currentNode: TreeNode, sele
   return [currentNode];
 }
 
-export function selectedConnectionDisconnectTargets(currentNode: TreeNode, selectedNodes: TreeNode[]): ConnectionTreeNode[] {
+export function selectedConnectionTestTargets(currentNode: TreeNode, selectedNodes: TreeNode[]): ConnectionTreeNode[] {
   return selectedConnectionActionTargets(currentNode, selectedNodes);
+}
+
+export function selectedConnectionDisconnectTargets(currentNode: TreeNode, selectedNodes: TreeNode[]): ConnectionTreeNode[] {
+  // Ignore selected folders without expanding them to unselected connections.
+  return selectedConnectionActionTargets(
+    currentNode,
+    selectedNodes.filter((node) => !isConnectionGroupNode(node)),
+  );
 }
 
 export function selectedConnectionMoveTargets(currentNode: TreeNode, selectedNodes: TreeNode[]): ConnectionTreeNode[] {

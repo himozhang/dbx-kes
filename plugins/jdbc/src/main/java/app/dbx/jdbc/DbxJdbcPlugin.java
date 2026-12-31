@@ -33,6 +33,10 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLClientInfoException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
+import java.sql.SQLTransientConnectionException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.sql.Statement;
@@ -84,6 +88,9 @@ public final class DbxJdbcPlugin {
             + "(?:FUNCTION|PROCEDURE|TRIGGER|PACKAGE(?:\\s+BODY)?|TYPE(?:\\s+BODY)?))\\b",
         Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
+    private static final Pattern ORACLE_RETURN_RESULT = Pattern.compile(
+        "(?<![\\w$#])DBMS_SQL\\s*\\.\\s*RETURN_RESULT\\s*\\(", Pattern.CASE_INSENSITIVE
+    );
     private static final Pattern ORACLE_PLSQL_BLOCK_END = Pattern.compile("\\bEND\\s*;\\s*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern ORACLE_NAMED_PLSQL_BLOCK_END = Pattern.compile(
         "\\bEND\\s+([A-Z0-9_$#]+)\\s*;\\s*$",
@@ -128,7 +135,9 @@ public final class DbxJdbcPlugin {
         StatementMaxRowsMode.READ_LOOP_ONLY
     );
     private static final JdbcDriverQuirks USE_CATALOG_QUIRKS = DEFAULT_QUIRKS.withUseCatalogFallbackSql(true);
+    private static final String WRAPPED_HIVE2_PREFIX = "jdbc:dualsecurity:hive2:";
     private static final JdbcDriverQuirks HIVE_QUIRKS = USE_CATALOG_QUIRKS.withSchemasAsDatabasesFallback(true);
+    private static final JdbcDriverQuirks PHOENIX_THIN_QUIRKS = DEFAULT_QUIRKS.withIgnoreCatalogForSchemaMetadata(true);
     private static final JdbcDriverQuirks KINGBASE_QUIRKS = DEFAULT_QUIRKS.withIgnoreCatalogForSchemaMetadata(true);
     private static final JdbcDriverQuirks SQLSERVER_QUIRKS = DEFAULT_QUIRKS.withMergeEmptyCatalogSchemas(true);
     private static final JdbcDriverQuirks TAOS_QUIRKS = DEFAULT_QUIRKS
@@ -176,6 +185,8 @@ public final class DbxJdbcPlugin {
         new JdbcDriverQuirkRule("jdbc:starrocks:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:doris:", USE_CATALOG_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:hive2:", HIVE_QUIRKS),
+        new JdbcDriverQuirkRule(WRAPPED_HIVE2_PREFIX, HIVE_QUIRKS),
+        new JdbcDriverQuirkRule("jdbc:phoenix:thin:", PHOENIX_THIN_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:kingbase", KINGBASE_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:sqlserver:", SQLSERVER_QUIRKS),
         new JdbcDriverQuirkRule("jdbc:jtds:sqlserver:", SQLSERVER_QUIRKS),
@@ -203,6 +214,7 @@ public final class DbxJdbcPlugin {
         String sharedConnectionKey = "";
         Connection sharedConnection;
         boolean manualTransactionActive;
+        boolean phoenixSchemaSelected;
         NativeLegacyJobSession nativeLegacyJob;
         String nativeLegacyJobConnectionKey = "";
         NativeJobSession nativeJobSession;
@@ -655,6 +667,15 @@ public final class DbxJdbcPlugin {
         try {
             if (shuttingDown || state.closing) throw new SQLException("JDBC logical session is closed");
             if ("openJdbcSession".equals(method)) return okResult();
+            if (isValidateConnection(method)) {
+                CONNECTION_STATE.set(state);
+                try {
+                    return validateConnection(connection, positiveInt(params, "timeoutSecs", 5));
+                } finally {
+                    state.activeStatement = null;
+                    CONNECTION_STATE.remove();
+                }
+            }
             authorizeNativeJobRequest(state, method, params, connection);
             if (state.nativeLegacyJob != null && !NativeLegacyJobSession.isMethod(method)) {
                 throw new SQLException("native_job_session_reserved");
@@ -670,7 +691,7 @@ public final class DbxJdbcPlugin {
             } catch (Exception | LinkageError error) {
                 state.largeValues.releaseSince(checkpoint);
                 if ("connect".equals(method)
-                    && (state.sharedConnection == null || !isPostgresJdbcUrl(optionalText(connection, "connection_string")))) {
+                    && (state.sharedConnection == null || !usesPostgresDatabaseRouting(optionalText(connection, "connection_string")))) {
                     closeSharedConnection();
                     state.closing = true;
                     LOGICAL_SESSIONS.remove(id, state);
@@ -728,6 +749,10 @@ public final class DbxJdbcPlugin {
                 ObjectNode result = MAPPER.createObjectNode();
                 result.put("ok", true);
                 response.set("result", result);
+                return response;
+            }
+            if (isValidateConnection(method)) {
+                response.set("result", validateConnection(connection, positiveInt(params, "timeoutSecs", 5)));
                 return response;
             }
             // Native Job callers own a Core metadata process; serve() serializes default requests.
@@ -849,7 +874,7 @@ public final class DbxJdbcPlugin {
         if (exactIdentity && !driverQuirks(connection).useOracleMetadata()) {
             throw new SQLException("Exact metadata identity is not supported for this JDBC dialect");
         }
-        if (isPostgresJdbcUrl(optionalText(connection, "connection_string"))) {
+        if (usesPostgresDatabaseRouting(optionalText(connection, "connection_string"))) {
             database = postgresDatabase(params);
             if (database != null) {
                 ObjectNode targeted = connection.deepCopy();
@@ -1001,6 +1026,134 @@ public final class DbxJdbcPlugin {
         return result;
     }
 
+    private static boolean isValidateConnection(String method) {
+        return "validateConnection".equals(method) || "validate_connection".equals(method);
+    }
+
+    private static ObjectNode validateConnection(JsonNode connection, int timeoutSecs) {
+        JdbcConnectionState state = connectionState();
+        if (state.nativeJobSession != null || state.nativeLegacyJob != null) {
+            return connectionVerdict(null);
+        }
+        String failure = sharedConnectionFailure(state, optionalText(connection, "connection_string"), timeoutSecs);
+        if (failure != null) {
+            closeSharedConnection();
+        }
+        return connectionVerdict(failure);
+    }
+
+    private static ObjectNode connectionVerdict(String failure) {
+        ObjectNode verdict = MAPPER.createObjectNode();
+        verdict.put("valid", failure == null);
+        if (failure != null) {
+            verdict.put("reason", failure);
+        }
+        return verdict;
+    }
+
+    private static String sharedConnectionFailure(JdbcConnectionState state, String url, int timeoutSecs) {
+        Connection active = state.sharedConnection;
+        if (active == null) {
+            return "JDBC connection is not open";
+        }
+        if (reportsClosed(active)) {
+            return "JDBC connection is closed";
+        }
+        if (state.manualTransactionActive || hasActiveQuerySession(active)) {
+            return null;
+        }
+        return answersValidationProbe(active, url, timeoutSecs) ? null : "JDBC connection is not valid";
+    }
+
+    private static boolean reportsClosed(Connection connection) {
+        try {
+            return connection.isClosed();
+        } catch (SQLException | RuntimeException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    private static boolean answersValidationProbe(Connection connection, String url, int timeoutSecs) {
+        try {
+            return connection.isValid(timeoutSecs);
+        } catch (SQLException | RuntimeException | LinkageError ignored) {
+        }
+        String probeSql = jdbcValidationQuery(url);
+        if (probeSql == null) {
+            return true;
+        }
+        try (Statement statement = connection.createStatement()) {
+            trackActiveStatement(statement);
+            try {
+                statement.setQueryTimeout(timeoutSecs);
+            } catch (SQLException | RuntimeException | LinkageError ignored) {
+            }
+            statement.execute(probeSql);
+            return true;
+        } catch (SQLException error) {
+            return !provesConnectionLost(connection, error);
+        } catch (RuntimeException | LinkageError ignored) {
+            return true;
+        }
+    }
+
+    private static boolean provesConnectionLost(Connection connection, SQLException error) {
+        if (reportsClosed(connection)) {
+            return true;
+        }
+        Throwable cause = error;
+        for (int depth = 0; cause != null && depth < 16; depth++) {
+            if (cause instanceof IOException
+                || cause instanceof SQLNonTransientConnectionException
+                || cause instanceof SQLTransientConnectionException
+                || cause instanceof SQLRecoverableException
+                || cause instanceof SQLTimeoutException) {
+                return true;
+            }
+            if (cause instanceof SQLException sqlError
+                && sqlError.getSQLState() != null
+                && sqlError.getSQLState().startsWith("08")) {
+                return true;
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
+
+    private static final List<String> SELECT_ONE_VALIDATION_URL_PREFIXES = List.of(
+        "jdbc:sqlserver:",
+        "jdbc:jtds:sqlserver:",
+        "jdbc:postgresql:",
+        "jdbc:mysql:",
+        "jdbc:mariadb:",
+        "jdbc:starrocks:",
+        "jdbc:doris:",
+        "jdbc:clickhouse:",
+        "jdbc:kingbase",
+        "jdbc:gaussdb:",
+        "jdbc:opengauss:",
+        "jdbc:h2:",
+        "jdbc:sqlite:",
+        "jdbc:duckdb:"
+    );
+
+    private static String jdbcValidationQuery(String url) {
+        if (urlMatchesPrefix(url, "jdbc:oracle:")
+            || urlMatchesPrefix(url, "jdbc:dm:")
+            || urlMatchesPrefix(url, "jdbc:oceanbase:oracle:")) {
+            return "SELECT 1 FROM DUAL";
+        }
+        if (urlMatchesPrefix(url, "jdbc:db2:")) {
+            return "SELECT 1 FROM SYSIBM.SYSDUMMY1";
+        }
+        for (String prefix : SELECT_ONE_VALIDATION_URL_PREFIXES) {
+            if (urlMatchesPrefix(url, prefix)) {
+                return "SELECT 1";
+            }
+        }
+        return null;
+    }
+
     private static ObjectNode databaseInfoResult(Connection connection) {
         ObjectNode result = MAPPER.createObjectNode();
         ObjectNode databaseInfo = databaseInfo(connection);
@@ -1029,9 +1182,46 @@ public final class DbxJdbcPlugin {
                     // Optional mode facts must not make ordinary JDBC metadata unavailable.
                 }
             }
+            applyGaussdbProductVersion(connection, info);
             return info;
         } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
             return MAPPER.createObjectNode();
+        }
+    }
+
+    /**
+     * JDBC {@link DatabaseMetaData} reports the PostgreSQL-compatibility layer
+     * version for GaussDB; the real product version lives in {@code pg_settings}.
+     * Surface {@code product_version} (with the {@code hotpatch_version} appended
+     * when the server runs one) instead of the compatibility-layer string.
+     */
+    private static void applyGaussdbProductVersion(Connection connection, ObjectNode info) {
+        if (!info.path("productName").asText().toLowerCase(Locale.ROOT).contains("gaussdb")) {
+            return;
+        }
+        String serverVersion = gaussdbSettingValue(connection, "product_version");
+        if (serverVersion == null) {
+            // Keep the JDBC-reported product version when the setting is absent.
+            return;
+        }
+        String hotpatchVersion = gaussdbSettingValue(connection, "hotpatch_version");
+        info.put("productVersion", hotpatchVersion == null ? serverVersion : serverVersion + " (" + hotpatchVersion + ")");
+    }
+
+    private static String gaussdbSettingValue(Connection connection, String name) {
+        try (Statement statement = connection.createStatement()) {
+            statement.setQueryTimeout(5);
+            try (ResultSet rows = statement.executeQuery("SELECT setting FROM pg_settings WHERE name = '" + name + "'")) {
+                if (rows.next()) {
+                    String value = rows.getString(1);
+                    if (value != null && !value.trim().isEmpty()) {
+                        return value.trim();
+                    }
+                }
+            }
+            return null;
+        } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
+            return null;
         }
     }
 
@@ -1140,7 +1330,7 @@ public final class DbxJdbcPlugin {
 
         ClassLoader loader = urls.isEmpty()
             ? Thread.currentThread().getContextClassLoader()
-            : new URLClassLoader(urls.toArray(URL[]::new), DbxJdbcPlugin.class.getClassLoader());
+            : new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
         Thread.currentThread().setContextClassLoader(loader);
         registeredDriverClassLoader = loader;
 
@@ -1184,12 +1374,12 @@ public final class DbxJdbcPlugin {
             configureOrdinaryAutoCommit(state.sharedConnection);
             return state.sharedConnection;
         }
-        boolean postgres = isPostgresJdbcUrl(url);
-        if (postgres && state.sharedConnection != null
+        boolean routed = usesPostgresDatabaseRouting(url);
+        if (routed && state.sharedConnection != null
             && (state.manualTransactionActive || hasActiveQuerySession(state.sharedConnection))) {
-            throw new SQLException("Cannot change PostgreSQL database while a transaction or query session is active");
+            throw new SQLException("Cannot change database while a transaction or query session is active");
         }
-        if (!postgres) closeSharedConnection();
+        if (!routed) closeSharedConnection();
 
         JdbcUrlCredentials urlCredentials = extractJdbcUrlCredentials(url);
         url = urlCredentials.url;
@@ -1218,7 +1408,7 @@ public final class DbxJdbcPlugin {
         // SQLException; Hive/Inceptor drivers may throw UnsupportedOperationException for optional
         // methods, which aborts connect before the intended driver is reached.
         Connection opened = connectWithRegisteredDriver(url, properties);
-        if (postgres) {
+        if (routed) {
             try {
                 configureOrdinaryAutoCommit(opened);
             } catch (SQLException | RuntimeException | Error error) {
@@ -1232,6 +1422,7 @@ public final class DbxJdbcPlugin {
             closeSharedConnection();
         }
         state.sharedConnection = opened;
+        state.phoenixSchemaSelected = false;
         state.sharedConnectionKey = key;
         configureOrdinaryAutoCommit(state.sharedConnection);
         return state.sharedConnection;
@@ -1376,9 +1567,13 @@ public final class DbxJdbcPlugin {
         }
     }
 
+    private static boolean isHive2Url(String url) {
+        return urlMatchesPrefix(url, "jdbc:hive2:") || urlMatchesPrefix(url, WRAPPED_HIVE2_PREFIX);
+    }
+
     private static boolean isHive2Connection(JsonNode connection) {
         String url = jdbcUrl(connection);
-        if (urlMatchesPrefix(url, "jdbc:hive2:")) {
+        if (isHive2Url(url)) {
             return true;
         }
         String driverClass = optionalText(connection, "jdbc_driver_class");
@@ -1559,6 +1754,17 @@ public final class DbxJdbcPlugin {
         JdbcDriverQuirks quirks
     ) throws SQLException {
         try {
+            if (isOracleConnection(connection) && isAnonymousOracleBlock(sql)
+                && ORACLE_RETURN_RESULT.matcher(stripCommentsAndLiterals(sql, true)).find()) {
+                // 匿名块可能先返回更新计数，沿用原语句读取第一个隐式游标，避免重复执行过程。
+                boolean hasResult = statement.execute(sql);
+                int count = hasResult ? -1 : statement.getUpdateCount();
+                while (!hasResult) {
+                    hasResult = statement.getMoreResults();
+                    if (!hasResult && statement.getUpdateCount() == -1) return new ExecutedStatement(null, count);
+                }
+                return new ExecutedStatement(statement.getResultSet(), -1);
+            }
             return executeStatementForResult(statement, sql, quirks);
         } catch (SQLException error) {
             if (isHive2RoutinesConnection(connection)
@@ -1606,6 +1812,7 @@ public final class DbxJdbcPlugin {
             }
             ObjectNode result = MAPPER.createObjectNode();
             ArrayNode columns = MAPPER.createArrayNode();
+            ArrayNode columnTypes = MAPPER.createArrayNode();
             ArrayNode rows = MAPPER.createArrayNode();
             ArrayNode largeCells = MAPPER.createArrayNode();
             boolean truncated = false;
@@ -1618,6 +1825,7 @@ public final class DbxJdbcPlugin {
                         String label = meta.getColumnLabel(i);
                         columns.add(label == null || label.isBlank() ? meta.getColumnName(i) : label);
                     }
+                    columnTypes = columnTypeNames(meta, columnCount);
                     for (int skipped = 0; skipped < rowOffset && rs.next(); skipped++) {
                         // Caché/IRIS does not support SQL offset pagination; advance
                         // the forward-only JDBC cursor before collecting this page.
@@ -1635,6 +1843,7 @@ public final class DbxJdbcPlugin {
             }
 
             result.set("columns", columns);
+            result.set("column_types", columnTypes);
             result.set("rows", rows);
             result.set("large_value_cells", largeCells);
             result.put("affected_rows", columns.isEmpty() ? Math.max(executed.updateCount(), 0) : 0);
@@ -1819,6 +2028,8 @@ public final class DbxJdbcPlugin {
         private final ResultSet resultSet;
         private final ResultSetMetaData meta;
         private final ArrayNode columns;
+        /** 建会话时就取好：每页都去问 meta 的话，游标关掉之后行为按 JDBC 规范是未定义的。 */
+        private final ArrayNode columnTypes;
         private final int maxRows;
         private final long startNanos;
         private final Connection connection;
@@ -1837,6 +2048,7 @@ public final class DbxJdbcPlugin {
             ResultSet resultSet,
             ResultSetMetaData meta,
             ArrayNode columns,
+            ArrayNode columnTypes,
             int maxRows,
             long startNanos,
             Connection connection,
@@ -1852,6 +2064,7 @@ public final class DbxJdbcPlugin {
             this.resultSet = resultSet;
             this.meta = meta;
             this.columns = columns;
+            this.columnTypes = columnTypes;
             this.maxRows = Math.max(1, maxRows);
             this.startNanos = startNanos;
             this.connection = connection;
@@ -1886,6 +2099,7 @@ public final class DbxJdbcPlugin {
         // it (see pagedQueryCannotReturnRows).
         boolean restoreAutoCommit = !pagedQueryCannotReturnRows(sql) && beginPagedQueryTransaction(connection, conn);
         Statement statement;
+        boolean cleanupTransferred = false;
         try {
             statement = createPagedQueryStatement(conn);
             trackActiveStatement(statement);
@@ -1903,6 +2117,7 @@ public final class DbxJdbcPlugin {
             if (rs == null) {
                 ObjectNode result = MAPPER.createObjectNode();
                 result.set("columns", MAPPER.createArrayNode());
+                result.set("column_types", MAPPER.createArrayNode());
                 result.set("rows", MAPPER.createArrayNode());
                 result.put("affected_rows", Math.max(executed.updateCount(), 0));
                 result.put("execution_time_ms", (System.nanoTime() - start) / 1_000_000);
@@ -1913,6 +2128,7 @@ public final class DbxJdbcPlugin {
                 // No cursor survives this statement, so end the transaction by
                 // committing: rollback here silently undid DDL/DML such as
                 // DROP TABLE or CREATE TABLE AS while reporting success (#13644).
+                cleanupTransferred = true;
                 commitPagedQueryTransaction(conn, restoreAutoCommit);
                 return result;
             }
@@ -1931,6 +2147,7 @@ public final class DbxJdbcPlugin {
                 rs,
                 meta,
                 columns,
+                columnTypeNames(meta, columnCount),
                 maxRows,
                 start,
                 conn,
@@ -1942,16 +2159,15 @@ public final class DbxJdbcPlugin {
                 deferredLobMode(connection, conn)
             );
             connectionState().querySessions.put(sessionId, session);
-            try {
-                return readQuerySessionPage(session, pageSize);
-            } catch (Exception | LinkageError error) {
-                connectionState().querySessions.remove(sessionId);
-                throw error;
-            }
+            cleanupTransferred = true;
+            return readQuerySessionPage(session, pageSize);
         } catch (Exception | LinkageError error) {
+            // The registered cursor or commit handler already owns cleanup,
+            // including rollback and restoring auto-commit on failure.
+            if (cleanupTransferred) throw error;
             try {
                 statement.close();
-            } catch (Exception ignored) {
+            } catch (Exception | LinkageError ignored) {
             }
             restorePagedQueryTransaction(conn, restoreAutoCommit);
             throw error;
@@ -2009,11 +2225,11 @@ public final class DbxJdbcPlugin {
         }
         try {
             connection.rollback();
-        } catch (SQLException ignored) {
+        } catch (SQLException | RuntimeException | LinkageError ignored) {
         }
         try {
             connection.setAutoCommit(true);
-        } catch (SQLException ignored) {
+        } catch (SQLException | RuntimeException | LinkageError ignored) {
         }
     }
 
@@ -2058,14 +2274,14 @@ public final class DbxJdbcPlugin {
     }
 
     private static JsonNode readQuerySessionPage(QuerySession session, int pageSize) throws SQLException {
-        trackActiveStatement(session.statement);
-        if (connectionState().closing) throw new SQLException("JDBC logical session is closed");
         int effectivePageSize = Math.max(1, pageSize);
         ArrayNode rows = MAPPER.createArrayNode();
         ArrayNode largeCells = MAPPER.createArrayNode();
         boolean truncated = false;
 
         try {
+        trackActiveStatement(session.statement);
+        if (connectionState().closing) throw new SQLException("JDBC logical session is closed");
         while (rows.size() < effectivePageSize && session.rowsReturned < session.maxRows) {
             ResultRow row;
             if (session.pendingRow != null) {
@@ -2107,6 +2323,7 @@ public final class DbxJdbcPlugin {
     private static ObjectNode queryPageResult(QuerySession session, ArrayNode rows, ArrayNode largeCells, boolean truncated, boolean hasMore) {
         ObjectNode result = MAPPER.createObjectNode();
         result.set("columns", session.columns.deepCopy());
+        result.set("column_types", session.columnTypes.deepCopy());
         result.set("rows", rows);
         result.set("large_value_cells", largeCells);
         result.put("affected_rows", 0);
@@ -2141,14 +2358,10 @@ public final class DbxJdbcPlugin {
         if (session == null) {
             return false;
         }
-        if (session.pendingRow != null) releaseRowValues(session.pendingRow);
-        try {
-            session.resultSet.close();
-        } catch (Exception ignored) {
-        }
-        try {
-            session.statement.close();
-        } catch (Exception ignored) {
+        LinkageError closeError = closeQuerySessionResources(session);
+        if (closeError != null) {
+            restorePagedQueryTransaction(session.connection, session.restoreAutoCommit);
+            throw closeError;
         }
         commitPagedQueryTransaction(session.connection, session.restoreAutoCommit);
         return true;
@@ -2164,16 +2377,30 @@ public final class DbxJdbcPlugin {
         if (session == null) {
             return;
         }
+        closeQuerySessionResources(session);
+        restorePagedQueryTransaction(session.connection, session.restoreAutoCommit);
+    }
+
+    private static LinkageError closeQuerySessionResources(QuerySession session) {
         if (session.pendingRow != null) releaseRowValues(session.pendingRow);
+        LinkageError closeError = null;
         try {
             session.resultSet.close();
+        } catch (LinkageError error) {
+            closeError = error;
         } catch (Exception ignored) {
         }
         try {
             session.statement.close();
+        } catch (LinkageError error) {
+            if (closeError == null) {
+                closeError = error;
+            } else if (closeError != error) {
+                closeError.addSuppressed(error);
+            }
         } catch (Exception ignored) {
         }
-        restorePagedQueryTransaction(session.connection, session.restoreAutoCommit);
+        return closeError;
     }
 
     private static void closeAllQuerySessions() {
@@ -2364,9 +2591,7 @@ public final class DbxJdbcPlugin {
 
             try {
                 try (Statement stmt = conn.createStatement()) {
-                    if (timeoutSecs >= 0) {
-                        try { stmt.setQueryTimeout(timeoutSecs); } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {}
-                    }
+                    applyQueryTimeout(stmt, timeoutSecs);
                     boolean hasResultSet = stmt.execute(trimStatementSql(sql));
                     if (hasResultSet) {
                         try (ResultSet rs = stmt.getResultSet()) {
@@ -2456,14 +2681,14 @@ public final class DbxJdbcPlugin {
             try (PreparedStatement explain = connection.prepareStatement(
                 "EXPLAIN PLAN SET STATEMENT_ID = '" + statementId + "' FOR " + statementSql
             )) {
-                applyExplainTimeout(explain, timeoutSecs);
+                applyQueryTimeout(explain, timeoutSecs);
                 nullBindExplainParameters(explain, statementSql);
                 explain.execute();
             }
             try (PreparedStatement read = connection.prepareStatement(
                 "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('" + displayTable + "', ?, 'TYPICAL +PREDICATE'))"
             )) {
-                applyExplainTimeout(read, timeoutSecs);
+                applyQueryTimeout(read, timeoutSecs);
                 read.setString(1, statementId);
                 try (ResultSet rows = read.executeQuery()) {
                     while (rows.next()) {
@@ -2477,7 +2702,7 @@ public final class DbxJdbcPlugin {
             try (PreparedStatement cleanup = connection.prepareStatement(
                 "DELETE FROM " + displayTable + " WHERE STATEMENT_ID = ?"
             )) {
-                applyExplainTimeout(cleanup, timeoutSecs);
+                applyQueryTimeout(cleanup, timeoutSecs);
                 cleanup.setString(1, statementId);
                 cleanup.executeUpdate();
             } catch (SQLException ignored) {}
@@ -2708,11 +2933,18 @@ public final class DbxJdbcPlugin {
         return end < 0 ? sql.length() - 1 : end + 1;
     }
 
-    private static void applyExplainTimeout(Statement statement, int timeoutSecs) throws SQLException {
-        if (timeoutSecs >= 0) {
-            try {
-                statement.setQueryTimeout(timeoutSecs);
-            } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {}
+    private static void applyQueryTimeout(Statement statement, int timeoutSecs) throws SQLException {
+        if (timeoutSecs < 0) return;
+        try {
+            statement.setQueryTimeout(timeoutSecs);
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {
+        } catch (SQLException error) {
+            // Some drivers report an optional JDBC feature through a plain SQLException.
+            String state = error.getSQLState();
+            if (state != null && state.startsWith("0A")) return;
+            String message = error.getMessage();
+            if (message != null && message.toLowerCase(Locale.ROOT).contains("unsupported feature - setquerytimeout()")) return;
+            throw error;
         }
     }
 
@@ -2733,12 +2965,7 @@ public final class DbxJdbcPlugin {
             } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {
             }
         }
-        if (timeoutSecs >= 0) {
-            try {
-                statement.setQueryTimeout(timeoutSecs);
-            } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {
-            }
-        }
+        applyQueryTimeout(statement, timeoutSecs);
     }
 
     private static String trimStatementSql(String sql) {
@@ -2766,6 +2993,11 @@ public final class DbxJdbcPlugin {
         // A standalone `/` line is the SQL*Plus command that runs a PL/SQL unit; the
         // driver needs only the unit itself.
         return isOraclePlSqlBlock(beforeSlash) ? beforeSlash : sql;
+    }
+
+    private static boolean isAnonymousOracleBlock(String sql) {
+        String keyword = firstSqlKeyword(sql);
+        return "BEGIN".equals(keyword) || "DECLARE".equals(keyword);
     }
 
     private static boolean isOraclePlSqlBlock(String sql) {
@@ -2837,6 +3069,10 @@ public final class DbxJdbcPlugin {
     }
 
     private static String stripCommentsAndLiterals(String sql) {
+        return stripCommentsAndLiterals(sql, false);
+    }
+
+    private static String stripCommentsAndLiterals(String sql, boolean oracle) {
         StringBuilder output = new StringBuilder(sql.length());
         boolean inLineComment = false;
         boolean inBlockComment = false;
@@ -2886,7 +3122,27 @@ public final class DbxJdbcPlugin {
                 inLineComment = true;
                 continue;
             }
-            if (ch == '#') {
+            if (oracle && (ch == 'q' || ch == 'Q')) {
+                int end = skipOracleAlternativeQuotedSql(sql, i);
+                if (end != i) {
+                    i = end;
+                    output.append(' ');
+                    continue;
+                }
+            }
+            if (oracle && ch == '"') {
+                // 仅保留完整匹配的系统标识符，不能把其他引号名称里的文本当成调用。
+                int end = skipDoubleQuotedSql(sql, i);
+                String name = sql.substring(i, end + 1);
+                switch (name) {
+                    case "\"DBMS_SQL\"" -> output.append("DBMS_SQL");
+                    case "\"RETURN_RESULT\"" -> output.append("RETURN_RESULT");
+                    default -> output.append(' ');
+                }
+                i = end;
+                continue;
+            }
+            if (!oracle && ch == '#') {
                 inLineComment = true;
                 continue;
             }
@@ -2916,6 +3172,27 @@ public final class DbxJdbcPlugin {
             return;
         }
         String catalog = emptyToNull(database);
+        if (quirks == PHOENIX_THIN_QUIRKS) {
+            String target = emptyToNull(schema) != null ? schema : catalog;
+            // 默认模式没有名称，复用已切换过模式的连接时才需要清空上次的选择。
+            JdbcConnectionState state = connectionState();
+            if (target != null) {
+                // Phoenix normalizes this JDBC property by stripping only the outer quotes
+                // or uppercasing an unquoted value. Pass the catalog name verbatim inside them.
+                conn.setSchema("\"" + target + "\"");
+                state.phoenixSchemaSelected = true;
+            } else if (state.phoenixSchemaSelected) {
+                // Avatica会省略空属性。带引号的空标识符可传到远端，Phoenix去掉引号后得到默认模式。
+                String reset = quoteAnsiIdentifier("");
+                conn.setSchema(reset);
+                String current = conn.getSchema();
+                if (current != null && !current.isEmpty() && !reset.equals(current)) {
+                    throw new SQLException("Phoenix Thin did not reset the default schema");
+                }
+                state.phoenixSchemaSelected = false;
+            }
+            return;
+        }
         if (catalog != null) {
             try {
                 conn.setCatalog(catalog);
@@ -3022,11 +3299,45 @@ public final class DbxJdbcPlugin {
         } catch (SQLException e) {
             catalogFailure = e;
         }
+        if (result.size() <= 1 && isPanweiJdbcUrl(optionalText(connection, "connection_string"))
+            && !connectionState().manualTransactionActive && !hasActiveQuerySession(conn)) {
+            addPanweiDatabases(conn, result);
+        }
         if (result.isEmpty() && quirks.useCatalogFallbackSql()) {
             addDatabasesFromShowDatabases(conn, result);
         }
+        if (result.isEmpty() && isSqliteMetadataUrl(metadata)) {
+            addDatabasesFromSqlitePragma(conn, result);
+        }
+        if (quirks == PHOENIX_THIN_QUIRKS) {
+            // Query Server可能把远端不支持Catalog的异常包装成普通SQLException。
+            if (catalogFailure != null && !(catalogFailure instanceof SQLFeatureNotSupportedException)
+                && !String.valueOf(catalogFailure.getMessage()).contains("java.sql.SQLFeatureNotSupportedException")) {
+                throw catalogFailure;
+            }
+            if (result.isEmpty()) {
+                try (ResultSet schemas = metadata.getSchemas()) {
+                    boolean hasDefault = false;
+                    while (schemas.next()) {
+                        String name = schemas.getString("TABLE_SCHEM");
+                        if (name == null || name.isBlank()) hasDefault = true;
+                        else addDatabase(result, name);
+                    }
+                    if (!hasDefault) {
+                    // With namespace mapping enabled, getSchemas lists registered namespaces,
+                    // which can omit the default namespace even when it contains tables.
+                    try (ResultSet tables = metadata.getTables(null, "", "%", jdbcTableTypes(metadata))) {
+                        hasDefault = tables.next();
+                    }
+                }
+                if (hasDefault) result.insertObject(0).put("name", "");
+                }
+            }
+            addDatabase(result, optionalText(connection, "database"));
+            return result;
+        }
         if (catalogFailure != null && result.isEmpty()) {
-            // Only tolerate getCatalogs failures when the SHOW DATABASES fallback recovered them.
+            // Only tolerate getCatalogs failures when a catalog fallback recovered them.
             throw catalogFailure;
         }
         if (result.isEmpty() && quirks.schemasAsDatabasesFallback()) {
@@ -3038,6 +3349,25 @@ public final class DbxJdbcPlugin {
         } catch (SQLFeatureNotSupportedException | AbstractMethodError | UnsupportedOperationException ignored) {
         }
         return result;
+    }
+
+    // PanWeiDB drivers can report only the URL's database through getCatalogs().
+    // Keep the original metadata if a restricted login cannot read pg_database.
+    private static void addPanweiDatabases(Connection conn, ArrayNode result) {
+        List<String> names = new ArrayList<>();
+        try (Statement statement = conn.createStatement()) {
+            if (statement == null) return;
+            try (ResultSet rs = statement.executeQuery(
+                "SELECT d.datname FROM pg_catalog.pg_database d "
+                    + "WHERE d.datallowconn AND NOT d.datistemplate "
+                    + "AND pg_catalog.has_database_privilege(d.oid, 'CONNECT') ORDER BY d.datname"
+            )) {
+                while (rs.next()) names.add(rs.getString(1));
+            }
+        } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
+            return;
+        }
+        for (String name : names) addDatabase(result, name);
     }
 
     private static void addSchemaDatabases(ArrayNode result, DatabaseMetaData metadata) {
@@ -3064,6 +3394,29 @@ public final class DbxJdbcPlugin {
         }
     }
 
+    private static void addDatabasesFromSqlitePragma(Connection conn, ArrayNode result) {
+        try (Statement statement = conn.createStatement()) {
+            if (statement == null) {
+                // Proxied or broken drivers may return null; let the schemas fallback take over.
+                return;
+            }
+
+            try (ResultSet rs = statement.executeQuery("PRAGMA database_list")) {
+                while (rs.next()) {
+                    // PRAGMA database_list columns:
+                    // 1 = seq
+                    // 2 = name
+                    // 3 = file
+                    String dbName = rs.getString(2);
+                    if (dbName != null && !"temp".equalsIgnoreCase(dbName.trim())) {
+                        addDatabase(result, dbName);
+                    }
+                }
+            }
+        } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
+        }
+    }
+
     private static void addDatabase(ArrayNode result, String name) {
         if (name == null || name.isBlank()) {
             return;
@@ -3082,9 +3435,38 @@ public final class DbxJdbcPlugin {
         ArrayNode result = MAPPER.createArrayNode();
         Connection conn = openConnection(connection);
         JdbcDriverQuirks quirks = driverQuirks(connection);
+        if (quirks == PHOENIX_THIN_QUIRKS) {
+            // 库节点已经对应单个模式，默认库下直接列出表。
+            if (database != null) result.add(database);
+            return result;
+        }
         String catalog = metadataCatalog(database, quirks);
         if (quirks.useOracleMetadata()) {
             return oracleListSchemas(conn);
+        }
+        if (catalog != null && usePrestoInformationSchemaTables(connection)) {
+            // Hetu 的 JDBC 元数据可能不返回 schema，按所选 catalog 查目录以保留空 schema 并避免跨库混入。
+            String sql = "SELECT schema_name FROM " + quoteAnsiIdentifier(catalog) +
+                ".information_schema.schemata ORDER BY schema_name";
+            try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    addSchema(result, rs.getString(1), false);
+                }
+                return result;
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+                result.removeAll();
+            }
+            // 驱动可能忽略目录参数，只保留明确属于所选目录的 schema，不回退到全局或会话默认值。
+            try (ResultSet rs = conn.getMetaData().getSchemas(catalog, null)) {
+                while (rs.next()) {
+                    if (catalog.equals(rs.getString("TABLE_CATALOG"))) {
+                        addSchema(result, rs.getString("TABLE_SCHEM"), false);
+                    }
+                }
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+                result.removeAll();
+            }
+            return result;
         }
         if (isZenithConnection(connection, conn)) {
             return zenithListSchemas(conn);
@@ -3140,6 +3522,31 @@ public final class DbxJdbcPlugin {
             }
         }
         return result;
+    }
+
+    private static boolean isDlcConnection(JsonNode connection) {
+        return urlMatchesPrefix(optionalText(connection, "connection_string"), "jdbc:dlc:")
+            || "com.tencent.cloud.dlc.jdbc.DlcDriver".equalsIgnoreCase(optionalText(connection, "jdbc_driver_class"));
+    }
+
+    private record DlcTableScope(String catalog, String database) {}
+
+    private static DlcTableScope dlcTableScope(JsonNode connection, String database, String schema) {
+        if (!isDlcConnection(connection)) return null;
+        String selectedSchema = emptyToNull(schema);
+        if (selectedSchema != null) return new DlcTableScope(emptyToNull(database), selectedSchema);
+        String selectedDatabase = emptyToNull(database);
+        return selectedDatabase == null ? null : new DlcTableScope(null, selectedDatabase);
+    }
+
+    private static boolean matchesDlcTableScope(ResultSet rs, DlcTableScope scope) throws SQLException {
+        if (scope == null) return true;
+        // DLC can ignore JDBC metadata filters. Check the returned scope before paging.
+        String schema = emptyToNull(rs.getString("TABLE_SCHEM"));
+        String catalog = emptyToNull(rs.getString("TABLE_CAT"));
+        if (schema == null) return scope.database().equals(catalog);
+        return scope.database().equals(schema)
+            && (scope.catalog() == null || catalog == null || scope.catalog().equals(catalog));
     }
 
     private static JsonNode listTables(
@@ -3198,9 +3605,10 @@ public final class DbxJdbcPlugin {
         }
         String catalog = metadataCatalog(database, quirks);
         String schemaPattern = resolveSchemaPattern(meta, database, schema, quirks);
-        boolean catalogHadTables = appendTables(result, meta, catalog, schemaPattern, types, filter, limit, offset);
+        DlcTableScope dlc = dlcTableScope(connection, database, schema);
+        boolean catalogHadTables = appendTables(result, meta, catalog, schemaPattern, types, filter, limit, offset, dlc);
         if (!catalogHadTables && catalog != null) {
-            appendTables(result, meta, null, schemaPattern, types, filter, limit, offset);
+            appendTables(result, meta, null, schemaPattern, types, filter, limit, offset, dlc);
         }
         return result;
     }
@@ -3305,9 +3713,10 @@ public final class DbxJdbcPlugin {
         if (!kingbase) {
             String[] tableTypes = constrainedJdbcTableTypes(jdbcTableTypes(meta), objectTypes);
             if (tableTypes.length > 0) {
-                appendTableObjects(result, meta, catalog, schemaPattern, schema, tableTypes);
+                DlcTableScope dlc = dlcTableScope(connection, database, schema);
+                appendTableObjects(result, meta, catalog, schemaPattern, schema, tableTypes, dlc);
                 if (result.isEmpty() && catalog != null) {
-                    appendTableObjects(result, meta, null, schemaPattern, schema, tableTypes);
+                    appendTableObjects(result, meta, null, schemaPattern, schema, tableTypes, dlc);
                 }
             }
         }
@@ -3358,7 +3767,7 @@ public final class DbxJdbcPlugin {
 
     private static boolean isHive2RoutinesConnection(JsonNode connection) {
         String url = optionalText(connection, "connection_string");
-        if (url != null && urlMatchesPrefix(url, "jdbc:hive2:")) {
+        if (isHive2Url(url)) {
             return true;
         }
         String driverClass = optionalText(connection, "jdbc_driver_class");
@@ -3777,6 +4186,7 @@ public final class DbxJdbcPlugin {
         JdbcDriverQuirks quirks
     ) throws SQLException {
         String schemaPattern = emptyToNull(schema);
+        if (schemaPattern == null && quirks == PHOENIX_THIN_QUIRKS) return database == null ? "" : database;
         if (schemaPattern == null || !quirks.caseInsensitiveSchemaMetadata()) {
             return schemaPattern;
         }
@@ -3821,7 +4231,8 @@ public final class DbxJdbcPlugin {
         String[] types,
         String filter,
         int limit,
-        int offset
+        int offset,
+        DlcTableScope dlc
     ) throws SQLException {
         String normalizedFilter = filter == null ? "" : filter.trim().toLowerCase(Locale.ROOT);
         int skipped = 0;
@@ -3829,6 +4240,7 @@ public final class DbxJdbcPlugin {
         boolean found = false;
         try (ResultSet rs = meta.getTables(catalog, schema, "%", types)) {
             while (rs.next()) {
+                if (!matchesDlcTableScope(rs, dlc)) continue;
                 found = true;
                 String name = rs.getString("TABLE_NAME");
                 String comment = rs.getString("REMARKS");
@@ -3995,10 +4407,12 @@ public final class DbxJdbcPlugin {
         String catalog,
         String schemaPattern,
         String schema,
-        String[] tableTypes
+        String[] tableTypes,
+        DlcTableScope dlc
     ) throws SQLException {
         try (ResultSet rs = meta.getTables(catalog, schemaPattern, "%", tableTypes)) {
             while (rs.next()) {
+                if (!matchesDlcTableScope(rs, dlc)) continue;
                 ObjectNode item = MAPPER.createObjectNode();
                 item.put("name", rs.getString("TABLE_NAME"));
                 item.put("object_type", rs.getString("TABLE_TYPE"));
@@ -4827,10 +5241,39 @@ public final class DbxJdbcPlugin {
         String schema,
         String table
     ) throws SQLException {
-        JdbcMetadataIdentity identity = new JdbcMetadataIdentity(catalog, schema, table);
+        String schemaPattern = escapeJdbcMetadataPattern(meta, schema);
+        String tablePattern = escapeJdbcMetadataPattern(meta, table);
+        JdbcMetadataIdentity target = new JdbcMetadataIdentity(catalog, schema, table);
+        int before = result.size();
+        JdbcMetadataIdentity identity = appendMatchingColumns(result, meta, target, schemaPattern, tablePattern);
+        if (result.size() == before && (!tablePattern.equals(table) || (schema != null && !schema.equals(schemaPattern)))) {
+            return appendMatchingColumns(result, meta, target, schema, table);
+        }
+        return identity;
+    }
+
+    private static JdbcMetadataIdentity appendMatchingColumns(
+        ArrayNode result,
+        DatabaseMetaData meta,
+        JdbcMetadataIdentity target,
+        String schemaPattern,
+        String tablePattern
+    ) throws SQLException {
+        String catalog = target.catalog();
+        String schema = target.schema();
+        String table = target.table();
+        JdbcMetadataIdentity identity = target;
         boolean identityResolved = false;
-        try (ResultSet rs = meta.getColumns(catalog, schema, table, "%")) {
+        try (ResultSet rs = meta.getColumns(catalog, schemaPattern, tablePattern, "%")) {
             while (rs.next()) {
+                // A driver without pattern escaping may return columns of
+                // neighboring tables for names containing '_' or '%'.
+                if ((schema != null && (schema.contains("_") || schema.contains("%"))
+                    && !schema.equals(metadataIdentityValue(rs, "TABLE_SCHEM", schema, false)))
+                    || ((table.contains("_") || table.contains("%"))
+                    && !table.equals(metadataIdentityValue(rs, "TABLE_NAME", table, false)))) {
+                    continue;
+                }
                 if (!identityResolved) {
                     identity = new JdbcMetadataIdentity(
                         metadataIdentityValue(rs, "TABLE_CAT", catalog, true),
@@ -4989,7 +5432,7 @@ public final class DbxJdbcPlugin {
 
     private static String connectionKey(JsonNode connection) {
         String connectionString = optionalText(connection, "connection_string");
-        if (isPostgresJdbcUrl(connectionString)) connectionString = jdbcUrl(connection);
+        if (usesPostgresDatabaseRouting(connectionString)) connectionString = jdbcUrl(connection);
         String jdbcxSecurityKey = isJdbcxUrl(connectionString)
             ? "|jdbcxHighPrivilegeExtensions=" + jdbcxHighPrivilegeExtensionsEnabled(connection)
             : "";
@@ -5053,8 +5496,12 @@ public final class DbxJdbcPlugin {
         return jdbcUrlWithPasswordKey(url, optionalText(connection, "password"));
     }
 
-    private static boolean isPostgresJdbcUrl(String url) {
-        return url != null && url.startsWith("jdbc:postgresql:");
+    private static boolean isPanweiJdbcUrl(String url) {
+        return urlMatchesPrefix(url, "jdbc:panweidb:");
+    }
+
+    private static boolean usesPostgresDatabaseRouting(String url) {
+        return url != null && (url.startsWith("jdbc:postgresql:") || isPanweiJdbcUrl(url));
     }
 
     private static String postgresDatabase(JsonNode node) {
@@ -5063,8 +5510,8 @@ public final class DbxJdbcPlugin {
     }
 
     private static String postgresDatabaseUrl(String url, String database) {
-        if (!isPostgresJdbcUrl(url) || database == null) return url;
-        String prefix = "jdbc:postgresql:";
+        if (!usesPostgresDatabaseRouting(url) || database == null) return url;
+        String prefix = isPanweiJdbcUrl(url) ? url.substring(0, "jdbc:panweidb:".length()) : "jdbc:postgresql:";
         int queryStart = url.indexOf('?');
         String location = url.substring(prefix.length(), queryStart < 0 ? url.length() : queryStart);
         String authority = "";
@@ -5175,7 +5622,15 @@ public final class DbxJdbcPlugin {
     }
 
     private static boolean isSqliteUrl(String url) {
-        return url.regionMatches(true, 0, "jdbc:sqlite:", 0, 12);
+        return url != null && url.regionMatches(true, 0, "jdbc:sqlite:", 0, 12);
+    }
+
+    private static boolean isSqliteMetadataUrl(DatabaseMetaData metadata) {
+        try {
+            return metadata != null && isSqliteUrl(metadata.getURL());
+        } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
+            return false;
+        }
     }
 
     private static boolean urlHasQueryParam(String url, String key) {
@@ -5392,7 +5847,7 @@ public final class DbxJdbcPlugin {
             if (exactIdentity) throw e;
             result.removeAll();
             try {
-                appendTables(result, conn.getMetaData(), null, owner, new String[]{"TABLE", "VIEW"}, null, 0, 0);
+                appendTables(result, conn.getMetaData(), null, owner, new String[]{"TABLE", "VIEW"}, null, 0, 0, null);
             } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
             }
             return result;
@@ -5419,7 +5874,7 @@ public final class DbxJdbcPlugin {
         } catch (SQLException e) {
             result.removeAll();
             try {
-                appendTableObjects(result, conn.getMetaData(), null, owner, schemaLabel, new String[]{"TABLE", "VIEW"});
+                appendTableObjects(result, conn.getMetaData(), null, owner, schemaLabel, new String[]{"TABLE", "VIEW"}, null);
             } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
             }
         }
@@ -5502,7 +5957,7 @@ public final class DbxJdbcPlugin {
             }
         } catch (SQLException e) {
             try {
-                appendTableObjects(result, conn.getMetaData(), null, owner, schemaLabel, new String[]{"SYNONYM", "ALIAS"});
+                appendTableObjects(result, conn.getMetaData(), null, owner, schemaLabel, new String[]{"SYNONYM", "ALIAS"}, null);
             } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
             }
         }
@@ -5696,11 +6151,30 @@ public final class DbxJdbcPlugin {
             }
         }
 
+        if (isDlcConnection(connection)) {
+            String type = normalizeObjectType(objectType);
+            if ("TABLE".equals(type) || "VIEW".equals(type)) {
+                DlcTableScope scope = dlcTableScope(connection, database, schema);
+                if (scope == null) {
+                    throw new SQLException("Object source requires a DLC database");
+                }
+                // The JDBC URL can point at a different catalog from the selected object.
+                String qualifiedName = qualifiedHiveName(scope.database(), name);
+                if (scope.catalog() != null) {
+                    qualifiedName = quoteHiveBacktickIdentifier(scope.catalog()) + "." + qualifiedName;
+                }
+                String command = "VIEW".equals(type) ? "SHOW CREATE VIEW " : "SHOW CREATE TABLE ";
+                JsonNode source = readShowCreateObjectSource(conn, command + qualifiedName, scope.database(), name, objectType);
+                if (source == null) throw new SQLException("Object source not found");
+                return source;
+            }
+        }
+
         if (isHive2RoutinesConnection(connection)) {
             String routineName = stripRoutineSignature(name);
             String normalizedType = normalizeObjectType(objectType);
             if ("VIEW".equals(normalizedType) || "TABLE".equals(normalizedType) || "MATERIALIZED_VIEW".equals(normalizedType)) {
-                return hive2ShowCreateObjectSource(conn, database, schema, name, objectType);
+                return showCreateObjectSource(conn, database, schema, name, objectType, "SHOW CREATE TABLE ");
             }
 
             LinkedHashSet<String> candidates = new LinkedHashSet<>();
@@ -6010,6 +6484,7 @@ public final class DbxJdbcPlugin {
         JsonNode indexes = listIndexes(connection, database, schema, table);
 
         JsonNode foreignKeys;
+        String tableComment;
         try (Connection conn = openConnection(connection)) {
             DatabaseMetaData meta = conn.getMetaData();
             JdbcDriverQuirks quirks = driverQuirks(connection);
@@ -6019,6 +6494,7 @@ public final class DbxJdbcPlugin {
             if (foreignKeys.isEmpty() && isSybaseConnection(connection) && schemaPattern != null) {
                 foreignKeys = listGenericForeignKeys(meta, catalog, null, table);
             }
+            tableComment = findGenericTableComment(meta, catalog, schemaPattern, table, isSybaseConnection(connection));
         }
 
         String source = GenericJdbcDdlBuilder.buildTableDdl(
@@ -6026,7 +6502,8 @@ public final class DbxJdbcPlugin {
             table,
             columns,
             indexes,
-            foreignKeys
+            foreignKeys,
+            tableComment
         );
         ObjectNode item = MAPPER.createObjectNode();
         item.put("name", table);
@@ -6034,6 +6511,80 @@ public final class DbxJdbcPlugin {
         putNullable(item, "schema", emptyToNull(schema));
         item.put("source", source);
         return item;
+    }
+
+    // A matching table without a remark is a successful lookup. Retrying it with
+    // a broader catalog or schema can copy another table's comment into the DDL.
+    private record TableCommentMatch(String comment) {}
+
+    static String findGenericTableComment(
+        DatabaseMetaData meta,
+        String catalog,
+        String schema,
+        String table,
+        boolean allowNullSchema
+    ) {
+        if (table == null || table.isBlank()) {
+            return null;
+        }
+        JdbcMetadataIdentity target = new JdbcMetadataIdentity(catalog, schema, table);
+        String escapedSchema = escapeJdbcMetadataPattern(meta, schema);
+        String escapedTable = escapeJdbcMetadataPattern(meta, table);
+        String[] catalogs = catalog == null ? new String[] { null } : new String[] { catalog, null };
+        String[] schemas = allowNullSchema && schema != null
+            ? new String[] { escapedSchema, null } : new String[] { escapedSchema };
+        for (String currentCatalog : catalogs) {
+            for (String pattern : schemas) {
+                TableCommentMatch match = readGenericTableComment(meta, target, currentCatalog, pattern, escapedTable);
+                // Some JDBC wrappers compare the pattern literally. Only retry
+                // a miss, and still validate the original qualified identity.
+                if (match == null && (!escapedTable.equals(table) || (pattern != null && !pattern.equals(schema)))) {
+                    match = readGenericTableComment(meta, target, currentCatalog, pattern == null ? null : schema, table);
+                }
+                if (match != null) {
+                    return match.comment();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static TableCommentMatch readGenericTableComment(
+        DatabaseMetaData meta,
+        JdbcMetadataIdentity target,
+        String catalog,
+        String schemaPattern,
+        String tablePattern
+    ) {
+        try (ResultSet rs = meta.getTables(catalog, schemaPattern, tablePattern, null)) {
+            TableCommentMatch best = null;
+            boolean exact = false;
+            boolean ambiguous = false;
+            while (rs != null && rs.next()) {
+                String name = rs.getString("TABLE_NAME");
+                if (name == null || !name.equalsIgnoreCase(target.table())) {
+                    continue;
+                }
+                String owner = metadataIdentityValue(rs, "TABLE_SCHEM", null, true);
+                String database = metadataIdentityValue(rs, "TABLE_CAT", null, true);
+                if ((target.schema() != null && owner != null && !target.schema().equals(owner))
+                    || (target.catalog() != null && database != null && !target.catalog().equals(database))) {
+                    continue;
+                }
+                boolean candidateExact = name.equals(target.table());
+                if (best == null || (candidateExact && !exact)) {
+                    best = new TableCommentMatch(emptyToNull(rs.getString("REMARKS")));
+                    exact = candidateExact;
+                    ambiguous = false;
+                } else if (candidateExact == exact) {
+                    ambiguous = true;
+                }
+            }
+            return ambiguous ? new TableCommentMatch(null) : best;
+        } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
+            // Table comments are optional detail; generic DDL must still succeed.
+            return null;
+        }
     }
 
     private static JsonNode listGenericForeignKeys(DatabaseMetaData meta, String catalog, String schemaPattern, String table) {
@@ -6060,12 +6611,13 @@ public final class DbxJdbcPlugin {
         return result;
     }
 
-    private static JsonNode hive2ShowCreateObjectSource(
+    private static JsonNode showCreateObjectSource(
         Connection conn,
         String database,
         String schema,
         String name,
-        String objectType
+        String objectType,
+        String command
     ) throws SQLException {
         LinkedHashSet<String> candidates = hive2DatabaseCandidates(database, schema);
         if (candidates.isEmpty()) {
@@ -6074,32 +6626,11 @@ public final class DbxJdbcPlugin {
 
         SQLException lastError = null;
         for (String candidateSchema : candidates) {
-            String sql = "SHOW CREATE TABLE " + qualifiedHiveName(candidateSchema, name);
-            try (Statement statement = conn.createStatement();
-                 ResultSet rs = statement.executeQuery(sql)) {
-                StringBuilder source = new StringBuilder();
-                while (rs.next()) {
-                    String line = rs.getString(1);
-                    if (line == null || line.isBlank()) {
-                        continue;
-                    }
-                    if (!source.isEmpty()) {
-                        source.append('\n');
-                    }
-                    source.append(line);
-                }
-                if (source.isEmpty()) {
-                    continue;
-                }
-                if (source.charAt(source.length() - 1) != '\n') {
-                    source.append('\n');
-                }
-                ObjectNode item = MAPPER.createObjectNode();
-                item.put("name", name);
-                item.put("object_type", objectType);
-                putNullable(item, "schema", emptyToNull(schema) != null ? schema : candidateSchema);
-                putNullable(item, "source", source.toString());
-                return item;
+            String sql = command + qualifiedHiveName(candidateSchema, name);
+            try {
+                String sourceSchema = emptyToNull(schema) != null ? schema : candidateSchema;
+                JsonNode source = readShowCreateObjectSource(conn, sql, sourceSchema, name, objectType);
+                if (source != null) return source;
             } catch (SQLException error) {
                 lastError = error;
             }
@@ -6109,6 +6640,29 @@ public final class DbxJdbcPlugin {
             throw lastError;
         }
         throw new SQLException("Object source not found");
+    }
+
+    private static JsonNode readShowCreateObjectSource(
+        Connection conn, String sql, String schema, String name, String objectType
+    ) throws SQLException {
+        try (Statement statement = conn.createStatement();
+             ResultSet rs = statement.executeQuery(sql)) {
+            StringBuilder source = new StringBuilder();
+            while (rs.next()) {
+                String line = rs.getString(1);
+                if (line == null || line.isBlank()) continue;
+                if (!source.isEmpty()) source.append('\n');
+                source.append(line);
+            }
+            if (source.isEmpty()) return null;
+            if (source.charAt(source.length() - 1) != '\n') source.append('\n');
+            ObjectNode item = MAPPER.createObjectNode();
+            item.put("name", name);
+            item.put("object_type", objectType);
+            putNullable(item, "schema", schema);
+            putNullable(item, "source", source.toString());
+            return item;
+        }
     }
 
     private static LinkedHashSet<String> hive2DatabaseCandidates(String database, String schema) {
@@ -6293,7 +6847,7 @@ public final class DbxJdbcPlugin {
 
         if (fullPrecisionIntegers && (columnType == Types.TINYINT || columnType == Types.SMALLINT
             || columnType == Types.INTEGER || columnType == Types.BIGINT)) {
-            return rs.getBigDecimal(index);
+            return decimalText(rs.getBigDecimal(index));
         }
 
         if (columnType == Types.BOOLEAN) {
@@ -6347,6 +6901,15 @@ public final class DbxJdbcPlugin {
             if (columnType == Types.BIT && bytes.length == 1 && (bytes[0] == 't' || bytes[0] == 'f')) {
                 return bytes[0] == 't';
             }
+            // 位串列即使没命中 BIT_STRING_JDBC_URL_PREFIXES（自定义/代理 URL、按驱动类推断的连接），
+            // 也不能落到 binaryToHex 变成 0x00/0x01；这里复用同一套位串解码。类型名缺失时保持
+            // 原来的 0x.. 展示：Types.BIT 在部分驱动上也用于数值列，没有位宽就无法安全展开。
+            if (isNamedBitStringColumn(meta, index)) {
+                Object bitValue = bitStringColumnValue(bytes, bitColumnPrecision(meta, index));
+                if (bitValue != BIT_COLUMN_UNSUPPORTED) {
+                    return bitValue;
+                }
+            }
             return binaryToHex(bytes);
         }
         if (value instanceof Clob clob) {
@@ -6367,12 +6930,29 @@ public final class DbxJdbcPlugin {
             return value.toString();
         }
         if (value instanceof BigDecimal decimal) {
-            return decimal;
+            return decimalText(decimal);
         }
         if (value instanceof Number || value instanceof Boolean || value instanceof String) {
             return value;
         }
         return value.toString();
+    }
+
+    // 精确十进制一律按字符串回传：Jackson 把 BigDecimal 写成 JSON number，前端 JSON.parse 再转
+    // double，17 位有效数字的 NUMBER 末位就被改掉（#18049）。Go agent 和原生驱动本来就返回字符串。
+    private static Object decimalText(BigDecimal value) {
+        return value == null ? null : value.toPlainString();
+    }
+
+    // 列类型名要跟着结果一起回传，否则下游只看到一串文本：结果网格的大小比较会退化成
+    // localeCompare（"10" 排在 "9" 前），XLSX 导出会写成文本单元格。驱动不给类型名就留空串，
+    // 下游按未知类型处理，和这个插件以前完全不发 column_types 时一样。
+    private static ArrayNode columnTypeNames(ResultSetMetaData meta, int columnCount) {
+        ArrayNode types = MAPPER.createArrayNode();
+        for (int i = 1; i <= columnCount; i++) {
+            types.add(columnTypeName(meta, i));
+        }
+        return types;
     }
 
     private static String clobToString(Clob clob) throws SQLException {
@@ -6505,17 +7085,21 @@ public final class DbxJdbcPlugin {
     private static final Object BIT_COLUMN_UNSUPPORTED = new Object();
 
     private static boolean isBitStringColumn(ResultSetMetaData meta, int index, int columnType) {
-        String typeName = columnTypeName(meta, index);
-        String normalized = typeName.trim().toLowerCase(Locale.ROOT);
+        if (isNamedBitStringColumn(meta, index)) {
+            return true;
+        }
+        return columnType == Types.BIT;
+    }
+
+    /** 类型名（而不是 JDBC 类型码）明确是位串列。`bool`/`boolean` 列同样上报 Types.BIT，必须排除。 */
+    private static boolean isNamedBitStringColumn(ResultSetMetaData meta, int index) {
+        String normalized = columnTypeName(meta, index).trim().toLowerCase(Locale.ROOT);
         if (normalized.equals("bool") || normalized.equals("boolean")) {
             // 金仓/PostgreSQL 的布尔列走 Types.BIT 上报，它们继续保持布尔值。
             return false;
         }
-        if (normalized.equals("bit") || normalized.equals("varbit") || normalized.startsWith("bit ")
-            || normalized.startsWith("bit(") || normalized.startsWith("bit varying")) {
-            return true;
-        }
-        return columnType == Types.BIT;
+        return normalized.equals("bit") || normalized.equals("varbit") || normalized.startsWith("bit ")
+            || normalized.startsWith("bit(") || normalized.startsWith("bit varying");
     }
 
     private static String columnTypeName(ResultSetMetaData meta, int index) {
@@ -6538,7 +7122,15 @@ public final class DbxJdbcPlugin {
             // wasNull() 区分 SQL NULL 与「驱动不支持按字节读取」。
             return rs.wasNull() ? null : BIT_COLUMN_UNSUPPORTED;
         }
-        int precision = bitColumnPrecision(meta, index);
+        return bitStringColumnValue(payload, bitColumnPrecision(meta, index));
+    }
+
+    /**
+     * 位串列载荷的取值规则（readBitStringColumnValue 与 readValue 的通用 byte[] 分支共用）：
+     * 布尔位串保持布尔、数值型 tinyint(1) 保持数值、其余还原成位串文本；
+     * 位宽不可信时返回 BIT_COLUMN_UNSUPPORTED，由调用方保持原来的 `0x..` 展示。
+     */
+    private static Object bitStringColumnValue(byte[] payload, int precision) {
         if (payload.length == 1 && precision <= 1 && (payload[0] == 't' || payload[0] == 'f')) {
             // GaussDB/金仓的布尔位串按 't'/'f' 返回，保持布尔语义；位宽大于 1 的列是位字段而不是布尔。
             return payload[0] == 't';
@@ -6550,7 +7142,6 @@ public final class DbxJdbcPlugin {
             return payload[0];
         }
         String bitString = bitStringFromPayload(payload, precision);
-        // 位宽不可信时 bitStringFromPayload 返回 null（不是 SQL NULL），交给通用分支保持 `0x..` 展示。
         return bitString == null ? BIT_COLUMN_UNSUPPORTED : bitString;
     }
 

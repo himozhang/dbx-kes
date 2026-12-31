@@ -24,19 +24,29 @@ type plDebugNativeBody struct {
 }
 
 type plDebugNativeNamedCall struct {
-	plan         *plDebugNativePlan
-	phase        sql.NullInt64
-	values       []sql.NullString
-	copied       []sql.NullInt64
-	arguments    []interface{}
-	oci          bool
-	ociValues    []string
-	lobs         map[int]*plDebugLobOutput
-	lengths      []sql.NullInt64
-	timezones    map[int]*[4]sql.NullString
-	ociTimezones map[int]*[4]string
-	inputZone    sql.NullString
-	ociInputZone string
+	plan                  *plDebugNativePlan
+	phase                 sql.NullInt64
+	values                []sql.NullString
+	copied                []sql.NullInt64
+	arguments             []interface{}
+	oci                   bool
+	ociValues             []string
+	lobs                  map[int]*plDebugLobOutput
+	cursors               map[int]*plDebugCursorOutput
+	ordinaryCursors       map[int]*plDebugReturnedCursor
+	ordinaryCursorResults map[int]map[string]interface{}
+	lengths               []sql.NullInt64
+	timezones             map[int]*[4]sql.NullString
+	ociTimezones          map[int]*[4]string
+	inputZone             sql.NullString
+	ociInputZone          string
+}
+
+func (p *plDebugNativePlan) cursorOutput(a plDebugNativeArgument) bool {
+	if p.ordinary {
+		return plOrdinaryCursorOutput(a)
+	}
+	return a.cursorOutput()
 }
 
 func (p *plDebugNativePlan) supplied() []plDebugNativeInput {
@@ -200,6 +210,11 @@ func (p *plDebugNativePlan) render(prefix string) plDebugNativeBody {
 		}
 		if recordTypes[a.Position] != "" {
 			kind = recordTypes[a.Position]
+		}
+		if p.cursorOutput(a) {
+			// The outer block can still close an exported cursor after an exception.
+			declarations += "  " + name + " SYS_REFCURSOR;\n"
+			return
 		}
 		if p.typedSignature != nil {
 			scoped += "  " + name + " " + kind + ";\n"
@@ -373,7 +388,7 @@ func (p *plDebugNativePlan) render(prefix string) plDebugNativeBody {
 	after := fmt.Sprintf("  :%d := %s;\n", index, phase)
 	completion := ""
 	if p.typedSignature != nil {
-		completion, after = fmt.Sprintf("  :%d := %s;\n", p.prefixCount(), phase), ""
+		after = ""
 		index--
 	}
 	lobLeft := ""
@@ -392,6 +407,9 @@ func (p *plDebugNativePlan) render(prefix string) plDebugNativeBody {
 		names = append(names, encoder.privateNames()...)
 	}
 	for field, a := range p.outputs() {
+		if p.cursorOutput(a) {
+			continue
+		}
 		done := fmt.Sprintf("%sDONE_%d", prefix, field)
 		declarations += "  " + done + " INTEGER := 0;\n"
 		names = append(names, done)
@@ -508,11 +526,39 @@ func (p *plDebugNativePlan) render(prefix string) plDebugNativeBody {
 			names = append(names, prefix+suffix)
 		}
 	}
+	if p.typedSignature != nil {
+		index++
+		completion = fmt.Sprintf("  :%d := %s;\n", index, phase)
+	}
+	var cursors strings.Builder
+	for field, a := range p.outputs() {
+		if !p.cursorOutput(a) {
+			continue
+		}
+		done := fmt.Sprintf("%sDONE_%d", prefix, field)
+		declarations += "  " + done + " INTEGER := 0;\n"
+		names = append(names, done)
+		value := locals[a.Position]
+		if p.ordinary && p.implicitResults {
+			fmt.Fprintf(&cursors, "  IF %s%%ISOPEN THEN\n    :%d := SYS.DBMS_SQL.TO_CURSOR_NUMBER(%s);\n    %s := 1;\n  ELSE\n    :%d := NULL;\n  END IF;\n  :%d := %s;\n", value, index+1, value, done, index+1, index+2, done)
+			index += 2
+			continue
+		}
+		// go-ora requires a live cursor for every cursor OUT bind. A closed or
+		// unopened cursor gets an empty placeholder, with its own receipt.
+		fmt.Fprintf(&cursors, "  IF %s%%ISOPEN THEN\n    IF %s >= 2 THEN %s := 1; END IF;\n  ELSE\n    OPEN %s FOR SELECT 1 FROM SYS.DUAL WHERE 1 = 0;\n  END IF;\n  :%d := %s;\n  :%d := %s;\n", value, phase, done, value, index+1, value, index+2, done)
+		index += 2
+	}
+	if p.typedSignature != nil {
+		completion += cursors.String()
+	} else {
+		after += cursors.String()
+	}
 	result := plDebugNativeBody{Declarations: declarations, Source: body, After: after, RollbackCondition: phase + " < 2", CallLine: callLine, CallLastLine: callLastLine, PrivateNames: names}
 	if p.typedSignature != nil {
 		result.ScopedDeclarations = scoped
 		result.Initialization = "    " + phase + " := -1;\n"
-		result.After += "  " + phase + " := 3;\n"
+		result.After += fmt.Sprintf("  IF %s >= 2 THEN %s := 3; END IF;\n", phase, phase)
 		result.Completion = completion
 	}
 	return result
@@ -523,7 +569,7 @@ func (p *plDebugNativePlan) bind(oci bool) (*plDebugNativeNamedCall, error) {
 		return nil, errors.New("typed debugger bind count budget exceeded")
 	}
 	outputs := p.outputs()
-	call := &plDebugNativeNamedCall{plan: p, values: make([]sql.NullString, len(outputs)), copied: make([]sql.NullInt64, len(outputs)), oci: oci, lobs: map[int]*plDebugLobOutput{}, lengths: make([]sql.NullInt64, len(outputs)), timezones: map[int]*[4]sql.NullString{}, ociTimezones: map[int]*[4]string{}}
+	call := &plDebugNativeNamedCall{plan: p, values: make([]sql.NullString, len(outputs)), copied: make([]sql.NullInt64, len(outputs)), oci: oci, lobs: map[int]*plDebugLobOutput{}, cursors: map[int]*plDebugCursorOutput{}, lengths: make([]sql.NullInt64, len(outputs)), timezones: map[int]*[4]sql.NullString{}, ociTimezones: map[int]*[4]string{}}
 	if oci {
 		call.ociValues = make([]string, len(p.outputs()))
 	}
@@ -604,6 +650,9 @@ func (p *plDebugNativePlan) bind(oci bool) (*plDebugNativeNamedCall, error) {
 	}
 	for i := range call.values {
 		a := outputs[i]
+		if p.cursorOutput(a) {
+			continue
+		}
 		if a.timezone() {
 			parts, ociParts := new([4]sql.NullString), new([4]string)
 			call.timezones[i], call.ociTimezones[i] = parts, ociParts
@@ -645,7 +694,38 @@ func (p *plDebugNativePlan) bind(oci bool) (*plDebugNativeNamedCall, error) {
 		}
 		call.arguments = append(call.arguments, plDebugOutArg(oci, &call.phase))
 	}
+	for i, output := range outputs {
+		if p.cursorOutput(output) {
+			if p.ordinary {
+				if call.ordinaryCursors == nil {
+					call.ordinaryCursors = map[int]*plDebugReturnedCursor{}
+				}
+				cursor := &plDebugReturnedCursor{}
+				call.ordinaryCursors[i] = cursor
+				bind := plDebugOutArg(false, &cursor.number)
+				if !p.implicitResults {
+					cursor.legacy = new(go_ora.RefCursor)
+					bind = sql.Out{Dest: cursor.legacy}
+				}
+				call.arguments = append(call.arguments, bind, plDebugOutArg(false, &call.copied[i]))
+				continue
+			}
+			cursor := newPLDebugCursorOutput(oci, &call.copied[i])
+			call.cursors[i] = cursor
+			call.arguments = append(call.arguments, cursor.bind, plDebugOutArg(oci, &call.copied[i]))
+		}
+	}
 	return call, nil
+}
+
+func (c *plDebugNativeNamedCall) cursorOutputs() []*plDebugCursorOutput {
+	outputs := make([]*plDebugCursorOutput, 0, len(c.cursors))
+	for i := range c.values {
+		if cursor := c.cursors[i]; cursor != nil {
+			outputs = append(outputs, cursor)
+		}
+	}
+	return outputs
 }
 
 func (c *plDebugNativeNamedCall) lobOutputs() []*plDebugLobOutput {
@@ -766,7 +846,7 @@ func (c *plDebugNativeNamedCall) result(capture plDebugNativeCapture, executionE
 	result["executionOutcome"], result["executionStage"] = "succeeded", "returned"
 	params := []map[string]interface{}{}
 	var returned interface{}
-	partial := false
+	partial, pending := false, false
 	if c.plan.timezoneTypes() {
 		zone := c.inputZone
 		if c.oci {
@@ -780,6 +860,35 @@ func (c *plDebugNativeNamedCall) result(capture plDebugNativeCapture, executionE
 		}
 	}
 	for i, a := range c.plan.outputs() {
+		if item := c.ordinaryCursorResults[i]; item != nil {
+			partial = partial || item["state"] == "error" || item["state"] == "partial"
+			if a.Position == 0 {
+				returned = item
+			} else {
+				params = append(params, item)
+			}
+			continue
+		}
+		if cursor := c.cursors[i]; cursor != nil {
+			item := plDebugNativeResultField(a, nil, cursor.state)
+			if cursor.preview != nil {
+				item["cursorPreview"] = cursor.preview
+			}
+			if cursor.reference != nil {
+				item["resultRef"] = cursor.reference
+			}
+			if cursor.err != nil {
+				item["error"] = cursor.err.Error()
+			}
+			partial = partial || cursor.state == "error" || cursor.state == "partial"
+			pending = pending || cursor.state == "pending"
+			if a.Position == 0 {
+				returned = item
+			} else {
+				params = append(params, item)
+			}
+			continue
+		}
 		if a.timezone() {
 			parts := [4]sql.NullString{}
 			if saved := c.timezones[i]; saved != nil {
@@ -903,6 +1012,8 @@ func (c *plDebugNativeNamedCall) result(capture plDebugNativeCapture, executionE
 	result["outParams"], result["returnValue"], result["outParamsState"] = params, returned, "available"
 	if partial {
 		result["outParamsState"], result["resultError"] = "partial", "Some returned result fields could not be verified"
+	} else if pending {
+		result["outParamsState"] = "pending"
 	}
 	if executionErr != nil {
 		result["resultError"] = "The target returned, but its result or output transfer failed"

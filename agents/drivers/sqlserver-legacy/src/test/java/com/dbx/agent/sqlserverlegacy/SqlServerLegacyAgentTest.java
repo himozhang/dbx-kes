@@ -8,11 +8,13 @@ import com.dbx.agent.test.TestSupport;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import javax.net.ssl.SSLException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.security.Security;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -20,6 +22,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -289,6 +292,87 @@ class SqlServerLegacyAgentTest {
     }
 
     @Test
+    void tlsTimeoutLoginAndTunnelResetsDoNotTriggerJtdsFallback() {
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException(
+                "The driver could not establish a secure connection to SQL Server by using Secure Sockets Layer (SSL) encryption. Error: \"Connection reset\".",
+                new SSLException("Connection reset", new SocketException("Connection reset"))
+            )
+        ));
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException(
+                "The driver could not establish a secure connection to SQL Server by using Secure Sockets Layer (SSL) encryption. Error: \"An existing connection was forcibly closed by the remote host\"."
+            )
+        ));
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException(
+                "驱动程序无法通过使用安全套接字层(SSL)加密与 SQL Server 建立安全连接。错误:“Connection reset”。",
+                new SocketException("Connection reset")
+            )
+        ));
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException(
+                "驅動程式無法使用安全通訊端層 (SSL) 加密與 SQL Server 建立安全連線。錯誤: \"Connection reset\"。"
+            )
+        ));
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException("Connection reset while waiting for server", new SocketTimeoutException("Read timed out"))
+        ));
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException("Login failed for user 'sa'", new SocketException("Connection reset"))
+        ));
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException("Failed to open HTTP tunnel script session: HTTP 502 Bad Gateway", new SocketException("Connection reset"))
+        ));
+        // Words merely containing "ssl" as an internal substring must not block a genuine prelogin reset.
+        Assertions.assertTrue(SqlServerLegacyAgent.shouldFallbackToJtds(
+            new SQLException("classloader initialized; Connection reset")
+        ));
+        // Cyclic nextException chains terminate cleanly.
+        SQLException a = new SQLException("outer error");
+        SQLException b = new SQLException("inner error");
+        a.setNextException(b);
+        b.setNextException(a);
+        Assertions.assertFalse(SqlServerLegacyAgent.shouldFallbackToJtds(a));
+    }
+
+    @Test
+    void combineFallbackFailurePreservesPrimaryErrorAndConfiguredTlsProtocol() {
+        SQLException primary = new SQLException("The TCP/IP connection to 127.0.0.1 failed: Connection reset", "08S01", 0);
+        SQLException fallback = new SQLException("Network error IOException: Connection reset", "08S01", 0);
+        ConnectParams disabledEncrypt = new ConnectParams(
+            "127.0.0.1",
+            14330,
+            "appdb",
+            "sa",
+            "secret",
+            "encrypt=false",
+            "",
+            false
+        );
+
+        SQLException combined = SqlServerLegacyAgent.combineFallbackFailure(primary, fallback, disabledEncrypt);
+
+        Assertions.assertTrue(combined.getMessage().contains("The TCP/IP connection to 127.0.0.1 failed: Connection reset"));
+        Assertions.assertTrue(combined.getMessage().contains("SQL Server 2000 fallback (jTDS 1.3.1) also failed: Network error IOException: Connection reset"));
+        Assertions.assertTrue(combined.getMessage().contains("sslProtocol=disabled"));
+        Assertions.assertSame(primary, combined.getCause().getCause());
+
+        ConnectParams tls12 = new ConnectParams(
+            "db.example.com",
+            1433,
+            "appdb",
+            "sa",
+            "secret",
+            "sslProtocol=TLSv1.2",
+            "",
+            false
+        );
+        SQLException combinedTls12 = SqlServerLegacyAgent.combineFallbackFailure(primary, fallback, tls12);
+        Assertions.assertTrue(combinedTls12.getMessage().contains("sslProtocol=TLSv1.2"));
+    }
+
+    @Test
     void jtdsUrlUsesLegacySqlServerSyntax() {
         ConnectParams params = new ConnectParams(
             "db.example.com",
@@ -332,9 +416,17 @@ class SqlServerLegacyAgentTest {
         Assertions.assertEquals("sales", SqlServerLegacyAgent.normalizeMetadataSchema("sales", "dbo"));
         Assertions.assertEquals("tenant_owner", SqlServerLegacyAgent.normalizeMetadataSchema("", "tenant_owner"));
         Assertions.assertEquals("dbo", SqlServerLegacyAgent.normalizeMetadataSchema(null, "  "));
+        String unqualifiedSchemaSql = SqlServerLegacyAgent.unqualifiedObjectSchemaSql();
+        // SQL Server 2005 has no OBJECT_SCHEMA_NAME; the lookup has to stay on
+        // 2005 catalogs (sys.objects/sys.schemas) and 2005 syntax (TOP, no OFFSET).
+        Assertions.assertFalse(unqualifiedSchemaSql.contains("OBJECT_SCHEMA_NAME"));
+        Assertions.assertFalse(unqualifiedSchemaSql.contains("OFFSET"));
         Assertions.assertEquals(
-            "SELECT COALESCE(OBJECT_SCHEMA_NAME(OBJECT_ID(QUOTENAME(?))), NULLIF(SCHEMA_NAME(), N''), N'dbo') AS schema_name",
-            SqlServerLegacyAgent.unqualifiedObjectSchemaSql()
+            "SELECT COALESCE((SELECT TOP 1 s.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id "
+                + "WHERE o.name = ? AND o.type IN ('U', 'V') "
+                + "ORDER BY CASE WHEN s.name = SCHEMA_NAME() THEN 0 WHEN s.name = N'dbo' THEN 1 ELSE 2 END, s.name"
+                + "), NULLIF(SCHEMA_NAME(), N''), N'dbo') AS schema_name",
+            unqualifiedSchemaSql
         );
         Assertions.assertEquals(
             "SELECT TOP 1 u.name AS schema_name FROM sysobjects o JOIN sysusers u ON o.uid = u.uid "
@@ -813,6 +905,51 @@ class SqlServerLegacyAgentTest {
             baseDdl,
             SqlServerLegacyAgent.appendTableCommentDdl(baseDdl, "dbo", "Users", "   ")
         );
+    }
+
+    @Test
+    void physicalConnectionRunsConnectionInitBatches() throws Exception {
+        SqlServerLegacyAgent agent = new SqlServerLegacyAgent();
+        List<String> executed = new ArrayList<>();
+        java.sql.Statement statement = proxy(java.sql.Statement.class, (method, args) -> {
+            if ("execute".equals(method.getName())) {
+                executed.add((String) args[0]);
+                return true;
+            }
+            return defaultValue(method.getReturnType());
+        });
+        Connection connection = proxy(Connection.class, (method, args) -> {
+            if ("createStatement".equals(method.getName())) return statement;
+            return defaultValue(method.getReturnType());
+        });
+        ConnectParams params = new ConnectParams();
+        params.setInit_batches(Arrays.asList("SET ARITHABORT ON;", "   ", "SET ANSI_NULLS ON;"));
+
+        agent.afterPhysicalConnect(params, connection);
+
+        Assertions.assertEquals(Arrays.asList("SET ARITHABORT ON;", "SET ANSI_NULLS ON;"), executed);
+    }
+
+    @Test
+    void initBatchFailureFailsTheConnectionWithTheBatchPosition() {
+        SqlServerLegacyAgent agent = new SqlServerLegacyAgent();
+        java.sql.Statement statement = proxy(java.sql.Statement.class, (method, args) -> {
+            if ("execute".equals(method.getName())) throw new SQLException("Incorrect syntax near 'ON'");
+            return defaultValue(method.getReturnType());
+        });
+        Connection connection = proxy(Connection.class, (method, args) -> {
+            if ("createStatement".equals(method.getName())) return statement;
+            return defaultValue(method.getReturnType());
+        });
+        ConnectParams params = new ConnectParams();
+        params.setInit_batches(Arrays.asList("SET ARITHABORT ON", "BROKEN"));
+
+        SQLException error = Assertions.assertThrows(
+            SQLException.class,
+            () -> agent.afterPhysicalConnect(params, connection)
+        );
+
+        Assertions.assertEquals("Connection init script batch 1 failed: Incorrect syntax near 'ON'", error.getMessage());
     }
 
     /**

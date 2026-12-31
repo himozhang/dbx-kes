@@ -1,4 +1,5 @@
 import type { ColumnInfo, DatabaseConnectionInfo, DatabaseType, ForeignKeyInfo, IndexInfo, TriggerInfo } from "@/types/database.ts";
+import { originalMysqlDirections } from "./mysqlIndexOrder";
 import type { ColumnExtra, EditableStructureColumn, EditableStructureForeignKey, EditableStructureIndex, EditableStructureTrigger } from "@/lib/table/tableStructureEditorSql.ts";
 import { getStarRocksCapabilities, STARROCKS_DATA_TYPES } from "@/lib/table/starrocksCapabilities";
 import { exactOracleTriggerMetadata, oracleTriggerIdentityKey } from "@/lib/database/oracleTriggerIdentity";
@@ -65,6 +66,34 @@ export function structureColumnCommentsForCopy(columns: readonly Pick<EditableSt
  * for a name the user typed (`#9654`) and for a metadata name, which is passed
  * through byte-exact so that an unrelated edit never turns into a bogus rename.
  */
+/**
+ * Characters that are invisible or confusable inside a column name. Cc covers
+ * control characters (tabs, newlines, DEL), Cf covers format characters (zero
+ * width, bidi, soft hyphen, BOM) and Zs covers every Unicode space; U+0020 is
+ * excluded because a normal space is visible and only matters at the edges.
+ */
+const INVISIBLE_COLUMN_NAME_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zs}]+/gu;
+
+/** Leading or trailing ASCII space: preserved byte-for-byte by SQL, but invisible in the input. */
+const EDGE_SPACE_COLUMN_NAME = /^ +| +$/g;
+
+function escapeColumnNameCharacters(characters: string): string {
+  return Array.from(characters)
+    .map((character) => "\\u" + character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0"))
+    .join("");
+}
+
+/**
+ * `name` with invisible characters spelled out as `\\uXXXX`, e.g. `id\\u200B`.
+ * Inner ASCII spaces stay readable; only leading/trailing ones are spelled out
+ * because they are invisible in the input yet preserved byte-for-byte by SQL.
+ * Equal to `name` when nothing is hidden.
+ */
+export function displayColumnNameWithInvisibleCharacters(name: string): string {
+  const escaped = name.replace(INVISIBLE_COLUMN_NAME_CHARACTERS, (characters) => (/^[ ]+$/u.test(characters) ? characters : escapeColumnNameCharacters(characters)));
+  return escaped.replace(EDGE_SPACE_COLUMN_NAME, escapeColumnNameCharacters);
+}
+
 export function draftColumnNameForSql(name: string, originalName?: string | null): string {
   return originalName === name ? name : name.trimEnd();
 }
@@ -108,6 +137,10 @@ function applyIdentifierCase(value: string, identifierCase: NonNullable<Database
   if (identifierCase === "lower") return value.toLowerCase();
   if (identifierCase === "upper") return value.toUpperCase();
   return value;
+}
+
+export function foldUnquotedTableIdentifier(name: string, databaseType?: DatabaseType, databaseInfo?: TableStructureIdentifierCaseInfo): string {
+  return applyIdentifierCase(name, databaseInfo?.unquotedIdentifierCase ?? defaultTableStructureIdentifierCaseInfo(databaseType).unquotedIdentifierCase);
 }
 
 export function tableStructureIdentifierComparisonKey(name: string, databaseType?: DatabaseType, databaseInfo?: TableStructureIdentifierCaseInfo): string {
@@ -167,6 +200,7 @@ function withPostgresArrayTypes(types: readonly string[]): string[] {
 }
 
 export const DATA_TYPE_OPTIONS: Record<string, string[]> = {
+  spark: ["STRING", "BOOLEAN", "TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "DECIMAL(10,2)", "DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "BINARY"],
   // Use complete nested declarations so selecting a complex type produces valid SQL.
   starrocks: STARROCKS_DATA_TYPES,
   mysql: [
@@ -576,6 +610,7 @@ export const DATA_TYPE_OPTIONS: Record<string, string[]> = {
   ],
   duckdb: ["BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL", "VARCHAR", "TEXT", "BLOB", "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL", "UUID", "JSON"],
   h2: ["BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "IDENTITY", "DECIMAL", "NUMERIC", "REAL", "DOUBLE", "FLOAT", "CHAR", "CHARACTER", "VARCHAR", "VARCHAR_IGNORECASE", "CLOB", "BINARY", "VARBINARY", "BLOB", "DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "UUID", "ARRAY", "JSON"],
+  cnosdb: ["BOOLEAN", "BIGINT", "BIGINT UNSIGNED", "DOUBLE", "STRING", "BINARY", "TIMESTAMP"],
 };
 
 const DATA_TYPE_OPTION_ALIASES: Partial<Record<DatabaseType, string>> = {
@@ -605,7 +640,11 @@ const DATA_TYPE_OPTION_ALIASES: Partial<Record<DatabaseType, string>> = {
 
 export function getDataTypeOptions(dbType: DatabaseType | undefined, dynamicOptions: readonly string[] = [], productVersion?: string): string[] {
   const key = dbType ? (DATA_TYPE_OPTION_ALIASES[dbType] ?? dbType) : "";
-  const fallback = DATA_TYPE_OPTIONS[key] ?? [];
+  const baseTypes = DATA_TYPE_OPTIONS[key] ?? [];
+  // VERSION() reports TiDB's release after the MySQL compatibility version.
+  const tidbVersion = dbType === "mysql" ? /(?:^|-)tidb-v(\d+)\.(\d+)\b/i.exec(productVersion?.trim() ?? "") : null;
+  const supportsTiDbVector = tidbVersion && (Number(tidbVersion[1]) > 8 || (tidbVersion[1] === "8" && Number(tidbVersion[2]) >= 4));
+  const fallback = supportsTiDbVector ? [...baseTypes, "vector"] : baseTypes;
   // MySQL-protocol/JDBC metadata may advertise MySQL types for StarRocks.
   // Keep its editor choices native instead of reintroducing UNSIGNED/TIMESTAMP.
   if (dbType === "starrocks") return getStarRocksCapabilities(productVersion).dataTypes;
@@ -881,10 +920,193 @@ export function parseMysqlGeneratedColumnExtra(extra: string): { expression: str
   return { expression, storage };
 }
 
-export function parseExtraToColumnExtra(extra: string | null | undefined, databaseType?: DatabaseType): ColumnExtra {
+export function canEditKingbaseAutoIncrement(column: EditableStructureColumn, columns: readonly EditableStructureColumn[], firstKey = columns.find((item) => !item.markedForDrop && item.isPrimaryKey)): boolean {
+  if (column.extra.autoIncrement) return true;
+  if (!column.isPrimaryKey || column.markedForDrop) return false;
+  return (
+    firstKey?.id === column.id &&
+    /^(?:tinyint|smallint|mediumint|int|integer|bigint|int2|int4|int8)(?:\s*\(\d+\))?(?:\s+unsigned)?$/i.test(column.dataType.trim()) &&
+    !column.defaultValue.trim() &&
+    !column.extra.identity &&
+    (!column.original?.extra?.trim() || column.original.extra.trim().toLowerCase() === "auto_increment") &&
+    !columns.some((other) => !other.markedForDrop && other.extra.autoIncrement)
+  );
+}
+
+/** Whether a SQL Server `ColumnInfo.extra` marks a computed column (with or without its definition). */
+export function isSqlServerComputedColumnExtra(extra: string | null | undefined): boolean {
+  const lower = (extra ?? "").trim().toLowerCase();
+  return lower === "computed" || lower.startsWith("computed ") || /^as\s*\(/.test(lower);
+}
+
+function findMatchingClosingParenIndex(value: string): number {
+  if (!value.startsWith("(")) return -1;
+  let depth = 0;
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let inBracket = false;
+  for (let index = 0; index < value.length; index += 1) {
+    const ch = value[index];
+    if (inSingleQuote) {
+      if (ch === "'") {
+        if (value[index + 1] === "'") index += 1;
+        else inSingleQuote = false;
+      }
+      continue;
+    }
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        if (value[index + 1] === '"') index += 1;
+        else inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (ch === "]") {
+        if (value[index + 1] === "]") index += 1;
+        else inBracket = false;
+      }
+      continue;
+    }
+    if (ch === "'") inSingleQuote = true;
+    else if (ch === '"') inDoubleQuote = true;
+    else if (ch === "[") inBracket = true;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+function stripSingleOuterParens(expression: string): string {
+  const trimmed = expression.trim();
+  if (!trimmed.startsWith("(") || !trimmed.endsWith(")")) return trimmed;
+  return findMatchingClosingParenIndex(trimmed) === trimmed.length - 1 ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
+// SQL Server identifiers can be case-sensitive. Only collapse whitespace outside quoted tokens.
+function normalizeSqlServerComputedExpression(expression: string): string {
+  const unwrapped = stripSingleOuterParens(expression);
+  let normalized = "";
+  let pendingSpace = false;
+  for (let index = 0; index < unwrapped.length; index += 1) {
+    const ch = unwrapped[index]!;
+    if (ch === "'" || ch === '"' || ch === "[") {
+      const closing = ch === "[" ? "]" : ch;
+      if (pendingSpace && normalized.length > 0) normalized += " ";
+      pendingSpace = false;
+      normalized += ch;
+      index += 1;
+      while (index < unwrapped.length) {
+        const quoted = unwrapped[index]!;
+        normalized += quoted;
+        if (quoted === closing) {
+          if (unwrapped[index + 1] === closing) {
+            normalized += unwrapped[index + 1]!;
+            index += 1;
+          } else {
+            break;
+          }
+        }
+        index += 1;
+      }
+    } else if (/\s/.test(ch)) {
+      pendingSpace = normalized.length > 0;
+    } else {
+      if (pendingSpace && normalized.length > 0) normalized += " ";
+      pendingSpace = false;
+      normalized += ch;
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Extracts a SQL Server computed-column definition from a raw `extra` string
+ * such as `computed AS ([QTY]*[PRICE]) PERSISTED` or `AS (QTY * PRICE)`.
+ * Returns undefined for bare `"computed"` (definition unavailable) and plain/identity columns.
+ */
+export function parseSqlServerComputedColumnExtra(extra: string): { expression: string; storage: "VIRTUAL" | "PERSISTED" } | undefined {
+  let rest = extra.trim();
+  if (/^computed\s+/i.test(rest)) {
+    rest = rest.replace(/^computed\s+/i, "");
+  }
+  if (!/^as(?:\s+|\()/i.test(rest)) return undefined;
+  const body = rest.replace(/^as\s*/i, "");
+  const close = findMatchingClosingParenIndex(body);
+  if (close <= 0) return undefined;
+  const expression = stripSingleOuterParens(body.slice(1, close).trim());
+  if (!expression) return undefined;
+  const tail = body
+    .slice(close + 1)
+    .trim()
+    .toUpperCase();
+  const storage = tail.startsWith("PERSISTED") || tail.startsWith("STORED") ? "PERSISTED" : "VIRTUAL";
+  return { expression, storage };
+}
+
+/** Whether editing an existing SQL Server column requires `DROP COLUMN` + `ADD` rebuild. */
+export function sqlServerComputedColumnNeedsRebuild(column: Pick<EditableStructureColumn, "extra" | "original" | "isNullable" | "markedForDrop">): boolean {
+  if (column.markedForDrop || !column.original) return false;
+  const origExtra = column.original.extra ?? "";
+  const origIsComputed = isSqlServerComputedColumnExtra(origExtra);
+  const generated = column.extra.generated;
+  if (generated && generated.expression.trim() === "" && generated.storage === undefined) {
+    return origIsComputed;
+  }
+  const currExpr = generated?.expression.trim() ?? "";
+  const currHasActive = currExpr !== "";
+  if (!origIsComputed) {
+    return currHasActive;
+  }
+  if (!generated) {
+    // Inherited legacy/unloaded computed column: only rebuild if user explicitly changes it.
+    return false;
+  }
+  if (!currHasActive) {
+    // Active toggle with blank expression fails validation instead of emitting rebuild DDL.
+    return false;
+  }
+  const origParsed = parseSqlServerComputedColumnExtra(origExtra);
+  if (!origParsed) return true;
+  const currPersisted = generated.storage === "PERSISTED" || generated.storage === "STORED";
+  const origPersisted = origParsed.storage === "PERSISTED";
+  if (normalizeSqlServerComputedExpression(currExpr) !== normalizeSqlServerComputedExpression(origParsed.expression) || currPersisted !== origPersisted) {
+    return true;
+  }
+  return column.isNullable !== column.original.is_nullable;
+}
+
+export function parseExtraToColumnExtra(extra: string | null | undefined, databaseType?: DatabaseType, metadata?: Pick<ColumnInfo, "identity_seed" | "identity_increment" | "identity_current">): ColumnExtra {
   const result: ColumnExtra = {};
-  if (!extra) return result;
-  const lower = extra.toLowerCase().trim();
+  const lower = (extra ?? "").toLowerCase().trim();
+
+  if (databaseType === "sqlserver") {
+    const computed = extra && parseSqlServerComputedColumnExtra(extra);
+    if (computed) return { generated: computed };
+    const structuredSeed = metadata?.identity_seed?.trim() || undefined;
+    const structuredIncrement = metadata?.identity_increment?.trim() || undefined;
+    const structuredCurrent = metadata?.identity_current?.trim() || undefined;
+    const hasStructuredIdentity = structuredSeed !== undefined || structuredIncrement !== undefined || structuredCurrent !== undefined;
+    if (!hasStructuredIdentity && !lower.includes("identity")) return result;
+    result.autoIncrement = true;
+    const identityMatch = lower.match(/identity\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)/i);
+    const seedSource = structuredSeed ?? identityMatch?.[1];
+    const incrementSource = structuredIncrement ?? identityMatch?.[2];
+    const parsedSeed = seedSource !== undefined && /^-?\d+$/.test(seedSource) && Number.isSafeInteger(Number(seedSource)) ? Number(seedSource) : undefined;
+    const parsedIncrement = incrementSource !== undefined && /^-?\d+$/.test(incrementSource) && Number.isSafeInteger(Number(incrementSource)) ? Number(incrementSource) : undefined;
+    if (parsedSeed !== undefined || parsedIncrement !== undefined || structuredCurrent !== undefined) {
+      result.identity = {
+        ...(parsedSeed !== undefined ? { seed: parsedSeed } : {}),
+        ...(parsedIncrement !== undefined ? { increment: parsedIncrement } : {}),
+        ...(structuredCurrent !== undefined ? { currentValue: structuredCurrent } : {}),
+      };
+    }
+    return result;
+  }
+
   if (!lower) return result;
 
   if (databaseType === "mysql" || databaseType === "sqlite") {
@@ -895,7 +1117,7 @@ export function parseExtraToColumnExtra(extra: string | null | undefined, databa
       result.onUpdateCurrentTimestamp = true;
     }
     if (databaseType === "mysql") {
-      const generated = parseMysqlGeneratedColumnExtra(extra);
+      const generated = parseMysqlGeneratedColumnExtra(extra ?? "");
       if (generated) result.generated = generated;
     }
   } else if (databaseType === "postgres" || databaseType === "gaussdb" || databaseType === "kwdb" || databaseType === "questdb" || databaseType === "highgo" || databaseType === "uxdb" || databaseType === "vastbase" || databaseType === "kingbase") {
@@ -910,6 +1132,7 @@ export function parseExtraToColumnExtra(extra: string | null | undefined, databa
         result.identity.increment = Number(sequenceMatch[2]);
       }
     } else if (databaseType === "kingbase") {
+      if (lower === "auto_increment") result.autoIncrement = true;
       // SQLServer compatibility reports IDENTITY(seed, increment) instead of PostgreSQL identity syntax.
       const sqlServerIdentityMatch = lower.match(/identity\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)/i);
       if (sqlServerIdentityMatch) {
@@ -917,17 +1140,6 @@ export function parseExtraToColumnExtra(extra: string | null | undefined, databa
         result.identity = {
           seed: Number(sqlServerIdentityMatch[1]),
           increment: Number(sqlServerIdentityMatch[2]),
-        };
-      }
-    }
-  } else if (databaseType === "sqlserver") {
-    if (lower.includes("identity")) {
-      result.autoIncrement = true;
-      const identityMatch = lower.match(/identity\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)/i);
-      if (identityMatch) {
-        result.identity = {
-          seed: Number(identityMatch[1]),
-          increment: Number(identityMatch[2]),
         };
       }
     }
@@ -1075,7 +1287,7 @@ function columnDefaultForEditor(column: Pick<ColumnInfo, "column_default" | "dat
   return defaultValue;
 }
 
-const CHARACTER_LENGTH_METADATA_TYPES = new Set(["binary", "bpchar", "char", "character", "character varying", "nchar", "nvarchar", "nvarchar2", "varbinary", "varchar", "varchar2"]);
+const CHARACTER_LENGTH_METADATA_TYPES = new Set(["binary", "bpchar", "char", "character", "character varying", "lvarchar", "nchar", "nvarchar", "nvarchar2", "varbinary", "varchar", "varchar2"]);
 const NUMERIC_PRECISION_METADATA_TYPES = new Set(["decimal", "number", "numeric"]);
 const XUGU_SINGLE_PRECISION_METADATA_TYPES = new Set(["bit", "time", "time with time zone", "timestamp", "timestamp with time zone", "varbit"]);
 
@@ -1113,7 +1325,9 @@ function columnDataTypeForEditor(column: ColumnInfo, databaseType?: DatabaseType
   if (databaseType === "dameng" && (normalized === "timestamp" || normalized === "time") && Number.isInteger(column.numeric_scale)) {
     return combineDataTypeForDatabase(databaseType, baseType, String(column.numeric_scale));
   }
-  if (NUMERIC_PRECISION_METADATA_TYPES.has(normalized) && Number.isInteger(column.numeric_precision) && Number(column.numeric_precision) > 0) {
+  // MONEY takes a precision and scale only in Informix and GBase 8s.
+  const hasPrecision = NUMERIC_PRECISION_METADATA_TYPES.has(normalized) || ((databaseType === "informix" || databaseType === "gbase8s") && normalized === "money");
+  if (hasPrecision && Number.isInteger(column.numeric_precision) && Number(column.numeric_precision) > 0) {
     const scale = Number.isInteger(column.numeric_scale) && Number(column.numeric_scale) >= 0 ? `,${column.numeric_scale}` : "";
     return combineDataTypeForDatabase(databaseType, baseType, `${column.numeric_precision}${scale}`);
   }
@@ -1136,7 +1350,7 @@ export function createColumnDrafts(columns: ColumnInfo[], databaseType?: Databas
       isPrimaryKey: column.is_primary_key,
       characterSet: column.character_set ?? "",
       collation: column.collation ?? "",
-      extra: parseExtraToColumnExtra(column.extra, databaseType),
+      extra: parseExtraToColumnExtra(column.extra, databaseType, column),
       original: { ...column, data_type: dataType, column_default: column.column_default === null ? null : defaultValue },
       originalPosition: index,
       markedForDrop: false,
@@ -1161,8 +1375,8 @@ export function createCopiedColumnDrafts(columns: ColumnInfo[], databaseType: Da
 
 /** Copy only field-local extras; keys and generated-value state are table-level concerns. */
 function copyableColumnExtra(extra: ColumnExtra): ColumnExtra {
-  const { autoIncrement: _autoIncrement, identity: _identity, ...copyableExtra } = extra;
-  return copyableExtra;
+  const { autoIncrement: _autoIncrement, identity: _identity, generated, ...copyableExtra } = extra;
+  return generated ? { ...copyableExtra, generated: { ...generated } } : copyableExtra;
 }
 
 /** Clone an editable field as a new column, without linking it to persisted metadata or key state. */
@@ -1296,7 +1510,7 @@ export function sortStructureIndexColumnOptions<T extends { name: string }>(opti
   return [...picked, ...unpicked];
 }
 
-export function createIndexDrafts(indexes: IndexInfo[]): EditableStructureIndex[] {
+export function createIndexDrafts(indexes: IndexInfo[], mysql = false): EditableStructureIndex[] {
   return indexes.map((index) => ({
     id: index.owner == null ? `existing:${index.name}` : `existing-owned-index:${JSON.stringify([index.owner, index.name])}`,
     name: index.name,
@@ -1310,6 +1524,7 @@ export function createIndexDrafts(indexes: IndexInfo[]): EditableStructureIndex[
     includedColumns: index.included_columns ? [...index.included_columns] : [],
     comment: index.comment ?? "",
     columnOpclasses: index.column_opclasses ? [...index.column_opclasses] : [],
+    ...(mysql ? { keyDirections: originalMysqlDirections(index) } : {}),
     original: index,
     markedForDrop: false,
   }));
@@ -1815,6 +2030,7 @@ export interface DataTypeDefaultOptions {
 
 export function getDefaultLengthForType(_dbType: DatabaseType | undefined, baseType: string, options: DataTypeDefaultOptions = {}): string {
   const key = baseType.trim().toLowerCase();
+  if (_dbType === "spark" && isDataTypeLengthDisabled(_dbType, baseType)) return "";
   if (_dbType === "starrocks" && isDataTypeLengthDisabled(_dbType, baseType)) return "";
   if ((_dbType === "oracle" || _dbType === "oceanbase-oracle") && key === "float") return "";
   if (_dbType === "duckdb" && (key === "float" || isDataTypeLengthDisabled(_dbType, baseType))) return "";
@@ -1895,6 +2111,7 @@ function isMysqlDeprecatedDefaultParameterType(baseType: string): boolean {
 
 export function isDataTypeLengthDisabled(_dbType: DatabaseType | undefined, baseType: string): boolean {
   const key = baseType.trim().toLowerCase();
+  if (_dbType === "spark") return !["char", "varchar", "decimal", "numeric"].includes(key);
   if (_dbType === "starrocks") {
     return !["tinyint", "smallint", "int", "integer", "bigint", "largeint", "char", "varchar", "binary", "varbinary", "decimal", "decimal32", "decimal64", "decimal128", "decimal256"].includes(key);
   }

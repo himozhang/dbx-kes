@@ -1,4 +1,4 @@
-﻿// @vitest-environment happy-dom
+// @vitest-environment happy-dom
 
 import { createApp, nextTick, type App } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,9 +11,13 @@ const mocks = vi.hoisted(() => ({
     driver_label: "Dameng",
   },
   ensureConnected: vi.fn(),
+  connectionIdentifierQuote: vi.fn(),
+  ensureConnectionIdentifierQuote: vi.fn(),
   executeQuery: vi.fn(),
   listDataTypes: vi.fn(),
   buildTableStructureChangeSql: vi.fn(),
+  buildCreateTableSql: vi.fn(),
+  buildSingleColumnAlterSql: vi.fn(),
   previewSqliteTableStructureChange: vi.fn(),
   buildMysqlAutoIncrementSql: vi.fn(),
   updateEditorSettings: vi.fn(),
@@ -36,35 +40,11 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("vue-i18n", async (original) => ({ ...(await original<typeof import("vue-i18n")>()), useI18n: () => ({ t: (key: string) => key }) }));
 
-vi.mock("@lucide/vue", async () => {
+vi.mock("@lucide/vue", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@lucide/vue")>();
   const { defineComponent, h } = await import("vue");
   const Icon = defineComponent({ name: "Icon", setup: () => () => h("span") });
-  return {
-    AlertTriangle: Icon,
-    Check: Icon,
-    ChevronDown: Icon,
-    ChevronRight: Icon,
-    ChevronUp: Icon,
-    ClipboardList: Icon,
-    Copy: Icon,
-    Database: Icon,
-    Info: Icon,
-    Keyboard: Icon,
-    KeyRound: Icon,
-    ListChevronsUpDown: Icon,
-    Loader2: Icon,
-    Maximize2: Icon,
-    Plus: Icon,
-    RefreshCw: Icon,
-    Rows3: Icon,
-    Save: Icon,
-    Search: Icon,
-    Settings: Icon,
-    SlidersHorizontal: Icon,
-    Trash2: Icon,
-    UserRound: Icon,
-    X: Icon,
-  };
+  return new Proxy(actual as Record<string, unknown>, { get: (target, key) => target[key as string] ?? Icon });
 });
 
 vi.mock("@/components/ui/button", async () => {
@@ -217,6 +197,8 @@ vi.mock("@/stores/connectionStore", () => ({
     connectionStateRevision: () => 0,
     isCurrentConnectionStateRevision: () => true,
     getConfig: (connectionId: string) => (connectionId === mocks.connection.id ? mocks.connection : undefined),
+    connectionIdentifierQuote: mocks.connectionIdentifierQuote,
+    ensureConnectionIdentifierQuote: mocks.ensureConnectionIdentifierQuote,
   }),
 }));
 vi.mock("@/stores/productionSafetyStore", () => ({ useProductionSafetyStore: () => ({ requestConfirmation: vi.fn() }) }));
@@ -243,6 +225,8 @@ vi.mock("@/lib/backend/api", () => ({
   executeQuery: mocks.executeQuery,
   listDataTypes: mocks.listDataTypes,
   buildTableStructureChangeSql: mocks.buildTableStructureChangeSql,
+  buildCreateTableSql: mocks.buildCreateTableSql,
+  buildSingleColumnAlterSql: mocks.buildSingleColumnAlterSql,
   previewSqliteTableStructureChange: mocks.previewSqliteTableStructureChange,
   buildMysqlAutoIncrementSql: mocks.buildMysqlAutoIncrementSql,
   buildTableOwnerChangeSql: mocks.buildTableOwnerChangeSql,
@@ -341,9 +325,19 @@ function draftWithColumns(count: number) {
 }
 
 async function mountEditor(
-  databaseType: "mysql" | "sqlserver" | "postgres" | "sqlite" | "oracle" | "oceanbase-oracle" | "iris" | "dameng" | "duckdb" | "informix" | "clickhouse",
+  databaseType: "mysql" | "sqlserver" | "postgres" | "sqlite" | "oracle" | "oceanbase-oracle" | "iris" | "dameng" | "duckdb" | "informix" | "clickhouse" | "saphana" | "kingbase",
   isPrimaryKey = false,
-  options: { database?: string; dynamicTypes?: string[]; identity?: { seed: number; increment: number }; tableName?: string; columnName?: string; foreignKeyRefTable?: string; draftOverride?: ReturnType<typeof draft>; onDraftUpdate?: (value: unknown) => void } = {},
+  options: {
+    database?: string;
+    dynamicTypes?: string[];
+    identity?: { seed: number; increment: number };
+    tableName?: string;
+    tableType?: "table" | "view" | "materialized_view";
+    columnName?: string;
+    foreignKeyRefTable?: string;
+    draftOverride?: ReturnType<typeof draft>;
+    onDraftUpdate?: (value: unknown) => void;
+  } = {},
 ) {
   mocks.connection.db_type = databaseType;
   mocks.connection.name = databaseType;
@@ -359,6 +353,7 @@ async function mountEditor(
     database: options.database ?? "test",
     schema: "SYSDBA",
     tableName: options.tableName ?? "users",
+    tableType: options.tableType,
     draft: options.draftOverride ?? draft(isPrimaryKey, options.identity, options.columnName, options.foreignKeyRefTable),
     "onUpdate:draft": options.onDraftUpdate,
   });
@@ -419,8 +414,28 @@ function buttonWithText(root: HTMLElement, text: string): HTMLButtonElement {
   return button;
 }
 
+async function mountWideCharColumnEditor() {
+  const draftOverride = draft();
+  const firstColumn = draftOverride.columns[0];
+  if (!firstColumn) throw new Error("Missing draft column");
+  firstColumn.dataType = "VARCHAR2(100)";
+  firstColumn.original.data_type = "VARCHAR2(100)";
+  return mountEditor("dameng", false, { draftOverride });
+}
+
+function lengthColumnWidthPx(root: HTMLElement): string {
+  const headerCells = Array.from(root.querySelectorAll<HTMLElement>(".structure-column-virtual-header-table th"));
+  const lengthCellIndex = headerCells.findIndex((cell) => cell.textContent?.includes("structureEditor.length"));
+  if (lengthCellIndex < 0) throw new Error("Missing length column header");
+  const cols = root.querySelectorAll<HTMLElement>(".structure-column-virtual-header-table colgroup col");
+  return cols[lengthCellIndex]?.style.width ?? "";
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.connectionIdentifierQuote.mockReturnValue(undefined);
+  mocks.ensureConnectionIdentifierQuote.mockResolvedValue(undefined);
+  mocks.buildSingleColumnAlterSql.mockResolvedValue({ statements: [], warnings: [] });
   mocks.editorSettings.generateSqlQuoteIdentifiers = true;
   mocks.previewSqliteTableStructureChange.mockResolvedValue({ statements: [], warnings: [], schemaRevision: "sqlite-revision" });
   mocks.loadObjectDdl.mockResolvedValue({ ddl: "CREATE TABLE users (id bigint)", cacheStatus: "remote" });
@@ -449,20 +464,85 @@ afterEach(() => {
 });
 
 describe("TableStructureEditor primary key editing", () => {
+  it.each(["view", "materialized_view"] as const)("passes the PostgreSQL %s kind when generating comment SQL", async (tableType) => {
+    const root = await mountEditor("postgres", false, { tableName: "orders_view", tableType });
+    const input = root.querySelector<HTMLInputElement>("[data-table-comment-input]")!;
+    expect(input.disabled).toBe(false);
+    input.value = "new comment";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    await vi.waitFor(() => expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(expect.objectContaining({ databaseType: "postgres", tableName: "orders_view", tableType, tableComment: "new comment" })));
+  });
+
+  it.each(["table", "view"] as const)("passes the HANA %s kind when generating comment SQL", async (tableType) => {
+    const root = await mountEditor("saphana", false, { database: "", tableName: "V_6200_YGMBBK", tableType });
+    const input = root.querySelector<HTMLInputElement>("[data-table-comment-input]")!;
+    expect(input.disabled).toBe(false);
+    input.value = "员工目标";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    await vi.waitFor(() =>
+      expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          databaseType: "saphana",
+          schema: "SYSDBA",
+          tableName: "V_6200_YGMBBK",
+          tableType,
+          tableComment: "员工目标",
+          originalTableComment: "",
+        }),
+      ),
+    );
+  });
+
+  it("adds a column in HANA create mode", async () => {
+    mocks.buildCreateTableSql.mockResolvedValue({ statements: [], warnings: [] });
+    const root = await mountEditor("saphana", false, { tableName: "", draftOverride: { ...draft(), newTableName: "new_table", columns: [] } });
+    const addColumn = buttonWithText(root, "structureEditor.addColumn");
+    expect(addColumn.disabled).toBe(false);
+
+    addColumn.click();
+    await nextTick();
+    const nameInput = root.querySelector<HTMLInputElement>('[data-column-row-index="0"] [data-column-name-input]')!;
+    nameInput.value = "new_col";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    await vi.waitFor(() => expect(mocks.buildCreateTableSql).toHaveBeenLastCalledWith(expect.objectContaining({ databaseType: "saphana", schema: "SYSDBA", tableName: "new_table", columns: [expect.objectContaining({ name: "new_col" })] }), undefined, undefined));
+  });
+
+  it("submits a primary key for an existing HANA table without one", async () => {
+    const root = await mountEditor("saphana");
+    const primaryKey = columnCheckbox(root, "structureEditor.primaryKey");
+    expect(primaryKey.disabled).toBe(false);
+
+    primaryKey.checked = true;
+    primaryKey.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() =>
+      expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          databaseType: "saphana",
+          columns: [expect.objectContaining({ isPrimaryKey: true, isNullable: false })],
+        }),
+      ),
+    );
+    expect(root.querySelector("[data-primary-key-name-input]")).toBeNull();
+  });
+
   it("allows enabling identity on an existing Dameng integer column", async () => {
     const root = await mountEditor("dameng");
     const identity = columnPropertyCheckbox(root, "structureEditor.identity");
-    const nullable = columnCheckbox(root, "structureEditor.nullable");
+    const notNull = columnCheckbox(root, "structureEditor.notNull");
 
     expect(identity.disabled).toBe(false);
-    expect(nullable.checked).toBe(true);
+    expect(notNull.checked).toBe(false);
 
     identity.checked = true;
     identity.dispatchEvent(new Event("change", { bubbles: true }));
     await nextTick();
 
     expect(identity.checked).toBe(true);
-    expect(nullable.checked).toBe(false);
+    expect(notNull.checked).toBe(true);
     expect(Array.from(root.querySelectorAll<HTMLInputElement>('[data-column-row-index="0"] input[type="number"]')).every((input) => !input.disabled)).toBe(true);
     await vi.waitFor(() => expect(mocks.buildTableStructureChangeSql).toHaveBeenCalled());
     expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(
@@ -503,17 +583,17 @@ describe("TableStructureEditor primary key editing", () => {
   it("enables the primary-key checkbox for an existing Dameng column and makes it not null", async () => {
     const root = await mountEditor("dameng");
     const primaryKey = columnCheckbox(root, "structureEditor.primaryKey");
-    const nullable = columnCheckbox(root, "structureEditor.nullable");
+    const notNull = columnCheckbox(root, "structureEditor.notNull");
 
     expect(primaryKey.disabled).toBe(false);
-    expect(nullable.checked).toBe(true);
+    expect(notNull.checked).toBe(false);
 
     primaryKey.checked = true;
     primaryKey.dispatchEvent(new Event("change", { bubbles: true }));
     await nextTick();
 
     expect(primaryKey.checked).toBe(true);
-    expect(nullable.checked).toBe(false);
+    expect(notNull.checked).toBe(true);
     await vi.waitFor(() => expect(mocks.buildTableStructureChangeSql).toHaveBeenCalled());
     expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -565,17 +645,17 @@ describe("TableStructureEditor primary key editing", () => {
   it.each(["oracle", "oceanbase-oracle"] as const)("enables a primary key on an existing keyless %s column and makes it not null", async (databaseType) => {
     const root = await mountEditor(databaseType);
     const primaryKey = columnCheckbox(root, "structureEditor.primaryKey");
-    const nullable = columnCheckbox(root, "structureEditor.nullable");
+    const notNull = columnCheckbox(root, "structureEditor.notNull");
 
     expect(primaryKey.disabled).toBe(false);
-    expect(nullable.checked).toBe(true);
+    expect(notNull.checked).toBe(false);
 
     primaryKey.checked = true;
     primaryKey.dispatchEvent(new Event("change", { bubbles: true }));
     await nextTick();
 
     expect(primaryKey.checked).toBe(true);
-    expect(nullable.checked).toBe(false);
+    expect(notNull.checked).toBe(true);
     await vi.waitFor(() => expect(mocks.buildTableStructureChangeSql).toHaveBeenCalled());
     expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -670,7 +750,7 @@ describe("TableStructureEditor primary key editing", () => {
   it("keeps the current SQL preview visible while a newer preview is loading", async () => {
     const root = await mountEditor("dameng", true);
     const primaryKey = columnCheckbox(root, "structureEditor.primaryKey");
-    const nullable = columnCheckbox(root, "structureEditor.nullable");
+    const notNull = columnCheckbox(root, "structureEditor.notNull");
     const firstSql = "ALTER TABLE users DROP CONSTRAINT users_pkey;";
 
     mocks.buildTableStructureChangeSql.mockResolvedValueOnce({ statements: [firstSql], warnings: [] });
@@ -686,8 +766,10 @@ describe("TableStructureEditor primary key editing", () => {
           resolveLatestPreview = resolve;
         }),
     );
-    nullable.checked = true;
-    nullable.dispatchEvent(new Event("change", { bubbles: true }));
+    // The column is NOT NULL while it is part of the primary key; clearing the
+    // "not null" checkbox makes it nullable and triggers the second preview.
+    notNull.checked = false;
+    notNull.dispatchEvent(new Event("change", { bubbles: true }));
     await nextTick();
 
     expect(buttonWithText(root, "structureEditor.copySql").disabled).toBe(true);
@@ -869,12 +951,22 @@ describe("TableStructureEditor action column", () => {
     expect(root.querySelector("[data-field-shortcut-hints]")).toBeNull();
 
     const addTooltip = root.querySelector<HTMLElement>("[data-add-column-shortcut-tooltip]");
+    const addButton = root.querySelector<HTMLElement>('button[aria-label="structureEditor.addColumn"]');
+    const copyColumnsButton = root.querySelector<HTMLElement>('button[aria-label="structureEditor.copyColumns"]');
     const copyButton = root.querySelector<HTMLElement>("[data-copy-column-shortcut-button]");
     const deleteButton = root.querySelector<HTMLElement>("[data-delete-column-shortcut-button]");
     expect(addTooltip?.getAttribute("delay-duration")).toBe("500");
-    expect(root.querySelector("[data-add-column-shortcut-content]")?.textContent).toBe("Shift+Enter");
-    // The add control already renders its label, so that hint stays a bare shortcut.
-    expect(root.querySelector("[data-add-column-shortcut-content]")?.textContent).not.toContain("structureEditor.addColumn");
+    const addShortcutContent = root.querySelector("[data-add-column-shortcut-content]");
+    expect(addShortcutContent?.textContent).toContain("structureEditor.addColumn");
+    expect(addShortcutContent?.textContent).toContain("Shift + ↵");
+    // No native title beside the custom tooltip, otherwise both render at once (#17001).
+    expect(addButton?.getAttribute("title")).toBeNull();
+    expect(addButton?.getAttribute("aria-label")).toBe("structureEditor.addColumn");
+    expect(copyColumnsButton?.getAttribute("title")).toBeNull();
+    expect(copyColumnsButton?.getAttribute("aria-label")).toBe("structureEditor.copyColumns");
+    const copyColumnsShortcutContent = root.querySelector("[data-copy-columns-shortcut-content]");
+    expect(copyColumnsShortcutContent?.textContent).toContain("structureEditor.copyColumns");
+    expect(copyColumnsShortcutContent?.textContent).toContain("Ctrl + Shift + C");
     // The icon-only copy/delete controls name the action next to the shortcut in native titles (#9870).
     expect(root.querySelector("[data-copy-column-shortcut-tooltip]")).toBeNull();
     expect(root.querySelector("[data-delete-column-shortcut-tooltip]")).toBeNull();
@@ -911,6 +1003,92 @@ describe("TableStructureEditor action column", () => {
     const addedInput = root.querySelector<HTMLInputElement>('[data-column-row-index="1"] [data-column-name-input]');
     expect(addedInput?.value).toBe("");
     expect(document.activeElement).toBe(addedInput);
+  });
+
+  it("adds a field on Shift+Enter from the column grid surface", async () => {
+    const root = await mountEditor("dameng");
+    const scroller = root.querySelector<HTMLElement>(".structure-column-virtual-scroller");
+    if (!scroller) throw new Error("Missing column grid scroller");
+
+    scroller.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", shiftKey: true, repeat: true }));
+    await nextTick();
+    expect(root.querySelector('[data-column-row-index="1"]')).toBeNull();
+
+    scroller.focus();
+    scroller.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", shiftKey: true }));
+
+    await vi.waitFor(() => expect(root.querySelector('[data-column-row-index="1"]')).not.toBeNull());
+    expect(document.activeElement).toBe(root.querySelector('[data-column-row-index="1"] [data-column-name-input]'));
+  });
+
+  it("adds a field on Shift+Enter while the add-column toolbar button has focus", async () => {
+    const root = await mountEditor("dameng");
+    const addButton = root.querySelector<HTMLButtonElement>('button[aria-label="structureEditor.addColumn"]');
+    if (!addButton) throw new Error("Missing add column button");
+
+    addButton.focus();
+    addButton.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", shiftKey: true }));
+
+    await vi.waitFor(() => expect(root.querySelector('[data-column-row-index="1"]')).not.toBeNull());
+  });
+
+  it("does not add a field on Shift+Enter inside the column search input", async () => {
+    const root = await mountEditor("dameng");
+    const searchInput = root.querySelector<HTMLInputElement>('input[placeholder="structureEditor.searchColumns"]');
+    if (!searchInput) throw new Error("Missing column search input");
+
+    searchInput.focus();
+    searchInput.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", shiftKey: true }));
+
+    await nextTick();
+    expect(root.querySelector('[data-column-row-index="1"]')).toBeNull();
+  });
+
+  it("leaves Shift+Enter to focused row controls such as the column type picker", async () => {
+    const root = await mountEditor("dameng");
+    const typePicker = root.querySelector<HTMLButtonElement>('[data-searchable-select="true"]');
+    if (!typePicker) throw new Error("Missing column type picker");
+
+    typePicker.focus();
+    const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", shiftKey: true });
+    typePicker.dispatchEvent(event);
+
+    await nextTick();
+    expect(event.defaultPrevented).toBe(false);
+    expect(root.querySelector('[data-column-row-index="1"]')).toBeNull();
+  });
+
+  it.each([
+    { density: "compact", expected: "160px" },
+    { density: "standard", expected: "176px" },
+    { density: "comfortable", expected: "192px" },
+  ] as const)("keeps the length unit selector wide enough for CHAR/BYTE in $density density", async ({ density, expected }) => {
+    const previousDensity = mocks.editorSettings.structureEditorDensity;
+    mocks.editorSettings.structureEditorDensity = density;
+    try {
+      const root = await mountWideCharColumnEditor();
+      const unitTrigger = root.querySelector<HTMLElement>('[aria-label="structureEditor.lengthUnit"]');
+      if (!unitTrigger) throw new Error("Missing length unit selector");
+      expect(unitTrigger.className).toContain("w-auto");
+      expect(unitTrigger.className).toContain("min-w-20");
+      expect(unitTrigger.className).not.toContain("w-16");
+      expect(lengthColumnWidthPx(root)).toBe(expected);
+    } finally {
+      mocks.editorSettings.structureEditorDensity = previousDensity;
+    }
+  });
+
+  it.each([
+    { savedWidth: 100, expected: "160px" },
+    { savedWidth: 240, expected: "240px" },
+  ])("keeps saved column widths compatible with the compact length floor ($savedWidth -> $expected)", async ({ savedWidth, expected }) => {
+    window.localStorage.setItem("dbx-structure-editor-column-widths", JSON.stringify({ compact: [28, 168, 136, savedWidth, 60, 52, 108, 220, 80, 120, 144, 108] }));
+    try {
+      const root = await mountWideCharColumnEditor();
+      expect(lengthColumnWidthPx(root)).toBe(expected);
+    } finally {
+      window.localStorage.removeItem("dbx-structure-editor-column-widths");
+    }
   });
 
   it("copies the field below the focused input on Mod+D", async () => {
@@ -1490,5 +1668,90 @@ describe("TableStructureEditor metadata loading", () => {
     await vi.waitFor(() => expect(mocks.loadObjectMetadataFacet).toHaveBeenCalledTimes(2));
     expect(mocks.loadObjectMetadataFacet.mock.calls.map((call) => call[1]).sort()).toEqual(["indexes", "owner"]);
     await vi.waitFor(() => expect(root.querySelector('[data-index-row-index="0"]')).not.toBeNull());
+  });
+
+  it("loads and passes the per-database backtick identifierQuote for Kingbase MySQL-mode edits (#14444)", async () => {
+    const quotes = new Map<string, string>([[`${mocks.connection.id}\u0000`, '"']]);
+    mocks.connectionIdentifierQuote.mockImplementation((id?: string, database?: string) => quotes.get(`${id ?? ""}\u0000${database ?? ""}`));
+    mocks.ensureConnectionIdentifierQuote.mockImplementation(async (id: string, database?: string) => {
+      const quote = database === "mysql_app" ? "`" : '"';
+      quotes.set(`${id}\u0000${database ?? ""}`, quote);
+      return quote;
+    });
+
+    const root = await mountEditor("kingbase", false, { database: "mysql_app", tableName: "tbXXX" });
+    mocks.buildTableStructureChangeSql.mockClear();
+
+    const notNullCheckbox = columnCheckbox(root, "structureEditor.notNull");
+    notNullCheckbox.checked = true;
+    notNullCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() =>
+      expect(mocks.buildTableStructureChangeSql).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          databaseType: "kingbase",
+          tableName: "tbXXX",
+          identifierQuote: "`",
+        }),
+      ),
+    );
+    expect(mocks.ensureConnectionIdentifierQuote).toHaveBeenCalledWith(mocks.connection.id, "mysql_app");
+  });
+
+  it("passes backtick identifierQuote to buildCreateTableSql for Kingbase MySQL-mode table creation (#14444)", async () => {
+    mocks.connection.db_type = "kingbase";
+    mocks.connection.name = "KingbaseES";
+    mocks.connection.driver_label = "KingbaseES";
+    mocks.ensureConnected.mockResolvedValue(undefined);
+    mocks.listDataTypes.mockResolvedValue([]);
+    mocks.connectionIdentifierQuote.mockReturnValue("`");
+    mocks.buildCreateTableSql.mockResolvedValue({
+      statements: ["CREATE TABLE `public`.`tbNew` (\n  `id` bigint\n);"],
+      warnings: [],
+    });
+
+    const root = document.createElement("div");
+    document.body.append(root);
+    const app = createApp(TableStructureEditor, {
+      connectionId: mocks.connection.id,
+      database: "mysql_app",
+      schema: "public",
+      tableName: "",
+      mode: "create",
+      draft: {
+        ...draft(),
+        newTableName: "tbNew",
+        columns: [
+          {
+            id: "new:1",
+            name: "id",
+            dataType: "bigint",
+            isNullable: false,
+            defaultValue: "",
+            comment: "",
+            isPrimaryKey: true,
+            extra: {},
+            markedForDrop: false,
+          },
+        ],
+      },
+    });
+    mountedApps.push(app);
+    app.mount(root);
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+
+    await vi.waitFor(() =>
+      expect(mocks.buildCreateTableSql).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          databaseType: "kingbase",
+          tableName: "tbNew",
+          identifierQuote: "`",
+        }),
+        undefined,
+        undefined,
+      ),
+    );
   });
 });

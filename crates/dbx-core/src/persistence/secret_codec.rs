@@ -70,6 +70,11 @@ pub struct SecretCodec {
     key: [u8; 32],
 }
 
+pub(super) enum SecretReadError {
+    Invalid(&'static str),
+    Authentication,
+}
+
 impl SecretCodec {
     /// Explicit, destructive-recovery provisioning only. Unlike the ordinary
     /// first-write path, never accept another writer's key as our new key.
@@ -352,27 +357,40 @@ impl SecretCodec {
     }
 
     pub fn decrypt(&self, namespace: &str, key: &str, envelope: &str) -> Result<String, String> {
+        self.decrypt_classified(namespace, key, envelope).map_err(|error| match error {
+            SecretReadError::Invalid(message) => message.to_string(),
+            SecretReadError::Authentication => "secret decryption failed".to_string(),
+        })
+    }
+
+    pub(super) fn decrypt_classified(
+        &self,
+        namespace: &str,
+        key: &str,
+        envelope: &str,
+    ) -> Result<String, SecretReadError> {
+        use SecretReadError::Invalid;
         let mut parts = envelope.split('.');
         if parts.next() != Some(PREFIX) {
-            return Err("unsupported secret envelope".to_string());
+            return Err(Invalid("unsupported secret envelope"));
         }
         let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts.next().ok_or("invalid secret envelope")?)
-            .map_err(|_| "invalid secret nonce".to_string())?;
+            .decode(parts.next().ok_or(Invalid("invalid secret envelope"))?)
+            .map_err(|_| Invalid("invalid secret nonce"))?;
         let ciphertext = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts.next().ok_or("invalid secret envelope")?)
-            .map_err(|_| "invalid secret ciphertext".to_string())?;
-        if parts.next().is_some() || nonce.len() != 12 {
-            return Err("invalid secret envelope".to_string());
+            .decode(parts.next().ok_or(Invalid("invalid secret envelope"))?)
+            .map_err(|_| Invalid("invalid secret ciphertext"))?;
+        if parts.next().is_some() || nonce.len() != 12 || ciphertext.len() < 16 {
+            return Err(Invalid("invalid secret envelope"));
         }
-        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|e| e.to_string())?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| Invalid("invalid secret key"))?;
         let plaintext = cipher
             .decrypt(
                 Nonce::from_slice(&nonce),
                 aes_gcm::aead::Payload { msg: &ciphertext, aad: aad(namespace, key).as_bytes() },
             )
-            .map_err(|_| "secret decryption failed".to_string())?;
-        String::from_utf8(plaintext).map_err(|_| "secret is not valid UTF-8".to_string())
+            .map_err(|_| SecretReadError::Authentication)?;
+        String::from_utf8(plaintext).map_err(|_| Invalid("secret is not valid UTF-8"))
     }
 }
 
@@ -458,13 +476,17 @@ fn platform_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, Str
 // protection that the Credential Manager itself provides. The mirror never
 // holds independently provisioned key material — it is only ever a copy of
 // the live credential-store key, so it can never outrank or replace it.
+/// Seals or opens the recovery-mirror blob (DPAPI in production, a fake in tests).
+#[cfg(any(test, all(feature = "os-keyring", target_os = "windows")))]
+type MirrorTransform<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
 #[cfg(any(test, all(feature = "os-keyring", target_os = "windows")))]
 fn keyring_codec_with_recovery_mirror(
     keyring_read: Result<Option<String>, String>,
     keyring_write: &dyn Fn(&str) -> Result<(), String>,
     mirror_path: Option<&std::path::Path>,
-    protect: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>,
-    unprotect: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>,
+    protect: MirrorTransform<'_>,
+    unprotect: MirrorTransform<'_>,
     allow_create: bool,
 ) -> Result<Option<SecretCodec>, String> {
     match keyring_read {
@@ -529,10 +551,7 @@ fn recovery_mirror_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(any(test, all(feature = "os-keyring", target_os = "windows")))]
-fn read_recovery_mirror(
-    path: &std::path::Path,
-    unprotect: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>,
-) -> Option<String> {
+fn read_recovery_mirror(path: &std::path::Path, unprotect: MirrorTransform<'_>) -> Option<String> {
     let contents = std::fs::read(path).ok()?;
     let blob = contents.strip_prefix(RECOVERY_MIRROR_MAGIC)?;
     let material = unprotect(blob).ok()?;
@@ -540,11 +559,7 @@ fn read_recovery_mirror(
 }
 
 #[cfg(any(test, all(feature = "os-keyring", target_os = "windows")))]
-fn recovery_mirror_needs_refresh(
-    path: &std::path::Path,
-    live_material: &str,
-    unprotect: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>,
-) -> bool {
+fn recovery_mirror_needs_refresh(path: &std::path::Path, live_material: &str, unprotect: MirrorTransform<'_>) -> bool {
     match read_recovery_mirror(path, unprotect) {
         Some(material) => material.trim() != live_material,
         None => true,
@@ -552,11 +567,7 @@ fn recovery_mirror_needs_refresh(
 }
 
 #[cfg(any(test, all(feature = "os-keyring", target_os = "windows")))]
-fn write_recovery_mirror(
-    path: &std::path::Path,
-    material: &str,
-    protect: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>,
-) -> Result<(), String> {
+fn write_recovery_mirror(path: &std::path::Path, material: &str, protect: MirrorTransform<'_>) -> Result<(), String> {
     let blob = protect(material.as_bytes())?;
     let mut contents = Vec::with_capacity(RECOVERY_MIRROR_MAGIC.len() + blob.len());
     contents.extend_from_slice(RECOVERY_MIRROR_MAGIC);
@@ -865,6 +876,27 @@ pub fn managed_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join(".dbx").join("secret.key")
 }
 
+impl SecretKeyPolicy {
+    /// Cache validation must never read a key from an unrelated profile.
+    pub(super) fn key_files(self, data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self == Self::TestDataDir {
+            return vec![managed_key_path(data_dir)];
+        }
+        if let Some(path) = std::env::var_os("DBX_SECRET_KEY_FILE") {
+            return vec![path.into()];
+        }
+        if std::env::var_os("DBX_SECRET_KEY").is_some() {
+            return Vec::new();
+        }
+        match self {
+            Self::PlatformDefault => default_key_path().into_iter().collect(),
+            Self::ExternalOnly => Vec::new(),
+            _ => vec![managed_key_path(data_dir)],
+        }
+    }
+}
+
 /// Every file that can supply key material on its own, in resolution order.
 /// Callers that cache a resolved codec can digest these paths to notice a key
 /// file that was added, replaced, or removed afterwards.
@@ -1079,7 +1111,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mirror = dir.path().join("secret-store.key.dpapi");
         // A mirror whose blob cannot be unprotected is treated as absent.
-        std::fs::write(&mirror, [RECOVERY_MIRROR_MAGIC, &[0xFF, 0xFE].as_slice()].concat()).unwrap();
+        std::fs::write(&mirror, [RECOVERY_MIRROR_MAGIC, [0xFF, 0xFE].as_slice()].concat()).unwrap();
 
         let written: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         let codec = keyring_codec_with_recovery_mirror(

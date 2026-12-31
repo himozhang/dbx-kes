@@ -69,6 +69,7 @@ fn prepare_schema_diff_function_signature() {
         resource_constraint: None,
         field_mappings: vec![],
         table_mappings: vec![],
+        target_server_version: None,
     };
     let _result: SchemaDiffPreparation = prepare_schema_diff(options);
 }
@@ -174,6 +175,7 @@ fn schema_diff_preparation_field_names() {
         resource_constraint: None,
         field_mappings: vec![],
         table_mappings: vec![],
+        target_server_version: None,
     });
 
     let json = serde_json::to_value(&result).unwrap();
@@ -198,6 +200,7 @@ fn data_compare_preparation_field_names() {
 
     let prep = DataComparePreparation {
         result: DataCompareResult {
+            ignored_only_count: 0,
             added: vec![DataCompareRow {
                 key: "1".to_string(),
                 key_values: [("id".to_string(), Value::Number(1.into()))].into(),
@@ -302,6 +305,7 @@ fn column_info_serialization_roundtrip() {
         character_set: None,
         collation: None,
         metadata_capabilities: None,
+        ..Default::default()
     };
     let json = serde_json::to_value(&col).unwrap();
     assert_eq!(json.get("is_unique"), Some(&serde_json::json!(true)));
@@ -352,6 +356,7 @@ fn table_columns_result_serialization_contract() {
             character_set: None,
             collation: None,
             metadata_capabilities: None,
+            ..Default::default()
         }],
         error: Some("partial".to_string()),
     };

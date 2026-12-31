@@ -53,6 +53,28 @@ pub async fn load_ai_config(state: State<'_, Arc<AppState>>) -> Result<Option<Ai
 }
 
 #[tauri::command]
+pub async fn load_web_search_config(
+    state: State<'_, Arc<AppState>>,
+) -> Result<dbx_core::web_search::WebSearchConfig, String> {
+    state.storage.load_web_search_config().await
+}
+
+#[tauri::command]
+pub async fn load_web_search_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<dbx_core::web_search::WebSearchStatus, String> {
+    state.storage.load_web_search_status().await
+}
+
+#[tauri::command]
+pub async fn save_web_search_config(
+    state: State<'_, Arc<AppState>>,
+    config: dbx_core::web_search::WebSearchConfig,
+) -> Result<(), String> {
+    state.storage.save_web_search_config(&config).await
+}
+
+#[tauri::command]
 pub async fn save_ai_provider_config(
     state: State<'_, Arc<AppState>>,
     provider: String,
@@ -381,6 +403,13 @@ pub async fn ai_agent_stream(
     // Set by the frontend exactly when this send carries a skill listing; the
     // agent loop appends the skill tools only then (ADR Decision 10).
     allow_skills: Option<bool>,
+    // Plugin connections the user attached to this conversation. Absent means
+    // "nothing attached": opening a plugin connection is not consent, so the
+    // agent gets no plugin tools.
+    plugin_connection_ids: Option<Vec<String>>,
+    // Per-run web search opt-in from the composer toggle. The backend still
+    // requires stored web search config to be enabled and valid.
+    web_search_enabled: Option<bool>,
 ) -> Result<String, String> {
     let mut request = resolve_cli_provider_request(request);
     merge_global_max_retries(
@@ -431,11 +460,29 @@ pub async fn ai_agent_stream(
         allow_write_sql.unwrap_or(false),
         confirmed_write_sql,
     );
+    let web_search = if web_search_enabled == Some(true) {
+        match state.storage.load_web_search_config().await {
+            Ok(web_config) => match dbx_core::web_search::WebSearchService::new(&web_config) {
+                Ok(service) => Some(Arc::new(service)),
+                Err(error) => {
+                    log::warn!("Web search requested but unavailable: {error}");
+                    None
+                }
+            },
+            Err(error) => {
+                log::warn!("Failed to load web search settings: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let agent_ctx = AgentLoopContext {
         state: state.inner().clone(),
         connection_id,
         database,
         selected_databases: selected_databases.unwrap_or_default(),
+        plugin_connection_ids: plugin_connection_ids.unwrap_or_default(),
         schema,
         db_type: parsed_db_type,
         cli_mcp_server_command,
@@ -445,6 +492,7 @@ pub async fn ai_agent_stream(
         session_id: Some(session_id.clone()),
         host_runtime: Some(tokio::runtime::Handle::current()),
         allow_skills: allow_skills.unwrap_or(false),
+        web_search,
     };
     let is_agent_mode = mode.as_deref() == Some("agent");
 
@@ -523,6 +571,31 @@ fn is_explicit_cli_path(command: &str) -> bool {
 #[tauri::command]
 pub async fn save_ai_conversation(state: State<'_, Arc<AppState>>, conversation: AiConversation) -> Result<(), String> {
     state.storage.save_ai_conversation(&conversation).await
+}
+
+/// Patches only the plugin attachment list; used by attachment toggles and the
+/// stale-snapshot repair so an older transcript is never re-written.
+#[tauri::command]
+pub async fn update_ai_conversation_plugin_connections(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+    plugin_connection_ids: Vec<String>,
+) -> Result<(), String> {
+    state.storage.update_ai_conversation_plugin_connection_ids(&conversation_id, &plugin_connection_ids).await
+}
+
+/// Column-only pin write (#14226). Deliberately separate from
+/// `save_ai_conversation`: a pin toggle must never rewrite the transcript.
+/// Returns `false` when the conversation no longer exists, so the UI can drop
+/// its stale row instead of confirming a pin that never reached disk.
+#[tauri::command]
+pub async fn save_ai_conversation_pin(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    pinned: bool,
+    pinned_at: Option<String>,
+) -> Result<bool, String> {
+    state.storage.save_ai_conversation_pin(&id, pinned, pinned_at).await
 }
 
 #[tauri::command]

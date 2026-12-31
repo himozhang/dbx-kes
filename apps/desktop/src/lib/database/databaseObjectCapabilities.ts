@@ -38,6 +38,10 @@ const KINGBASE_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VI
 // Kingbase in Oracle compatibility mode additionally exposes user-defined types.
 const KINGBASE_ORACLE_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VIEW", "PROCEDURE", "FUNCTION", "TRIGGER", "SEQUENCE", "PACKAGE", "TYPE"];
 const VASTBASE_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VIEW", "PROCEDURE", "FUNCTION", "SEQUENCE", "TYPE"];
+// Vastbase G100 in Oracle-compatible mode keeps packages in gs_package, the same
+// catalog openGauss uses, so the A-mode tree advertises both package objects
+// (t8y2/dbx#15359).
+const VASTBASE_A_OBJECTS: SidebarObjectKind[] = [...VASTBASE_OBJECTS, "PACKAGE", "PACKAGE_BODY"];
 
 const POSTGRES_LIKE_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VIEW", "PROCEDURE", "FUNCTION"];
 const ORACLE_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VIEW", "PROCEDURE", "FUNCTION", "TRIGGER", "SEQUENCE", "INDEX", "SYNONYM", "PACKAGE", "PACKAGE_BODY", "TYPE", "TYPE_BODY"];
@@ -46,6 +50,32 @@ const DAMENG_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VIEW
 
 export function supportsSchemaIndexManagement(dbType?: DatabaseType): boolean {
   return dbType === "oracle" || dbType === "oceanbase-oracle" || dbType === "dameng";
+}
+
+// MySQL-family servers keep leading/trailing spaces inside quoted identifiers
+// (`\` orders \`` is a different table from `\`orders\``). Table-like rows from
+// these databases must carry the driver-reported name byte-for-byte, otherwise
+// the sidebar, object browser and later ALTER statements address the wrong
+// table (#14905). Other dialects keep the historical normalized name.
+const EXACT_TABLE_IDENTIFIER_DATABASES = new Set<DatabaseType>(["mysql", "doris", "starrocks", "goldendb"]);
+
+export function isTableLikeObjectKind(objectKind?: string | null): boolean {
+  if (!objectKind) return false;
+  const normalized = objectKind
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+  return normalized === "TABLE" || normalized === "VIEW" || normalized === "MATERIALIZED_VIEW";
+}
+
+/**
+ * Whether a table-like object's driver-reported name and schema must be kept
+ * exactly as returned (only emptiness-trimmed) instead of normalized.
+ * `objectKind` must already be a normalized sidebar kind (TABLE/VIEW/
+ * MATERIALIZED_VIEW); callers pass the result of `normalizeSidebarObjectKind`.
+ */
+export function preservesExactTableIdentifier(dbType?: DatabaseType, objectKind?: string | null): boolean {
+  return !!dbType && EXACT_TABLE_IDENTIFIER_DATABASES.has(dbType) && isTableLikeObjectKind(objectKind);
 }
 const XUGU_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "PROCEDURE", "FUNCTION", "TRIGGER", "SEQUENCE", "SYNONYM", "PACKAGE", "PACKAGE_BODY", "TYPE", "TYPE_BODY"];
 const FIREBIRD_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "PROCEDURE", "FUNCTION_INTERNAL", "FUNCTION_UDF", "TRIGGER", "SEQUENCE", "INDEX", "PACKAGE"];
@@ -68,6 +98,7 @@ const DATABASE_TYPE_OBJECTS = new Map<DatabaseType, SidebarObjectKind[]>([
   ["dameng", DAMENG_OBJECTS],
   ["oceanbase-oracle", OCEANBASE_ORACLE_OBJECTS],
   ["xugu", XUGU_OBJECTS],
+  ["sundb", [...ROUTINE_OBJECTS, "SEQUENCE"]],
   ["firebird", FIREBIRD_OBJECTS],
   ["mysql", MYSQL_OBJECTS],
   // Explicit entry so schema-diff routine gating can opt in without relying on the
@@ -81,9 +112,8 @@ const DATABASE_TYPE_OBJECTS = new Map<DatabaseType, SidebarObjectKind[]>([
   ["cloudflare-d1", TABLE_VIEW_OBJECTS],
   ["duckdb", TABLE_VIEW_OBJECTS],
   ["clickhouse", TABLE_VIEW_OBJECTS],
-  ["gbase8s", TABLE_VIEW_OBJECTS],
-  // Informix lists procedures/functions from sysprocedures natively, so keep
-  // the routine-capable set here instead of the TABLE/VIEW-only one.
+  // Both agents list procedures and functions through sysprocedures.
+  ["gbase8s", ROUTINE_OBJECTS],
   ["informix", ROUTINE_OBJECTS],
   // Doris: backend listing path still uses the generic SHOW TABLES path (see
   // `list_tables_once` for `PoolKind::Mysql` in crates/dbx-core/src/schema/mod.rs)
@@ -112,6 +142,7 @@ const DATABASE_TYPE_OBJECTS = new Map<DatabaseType, SidebarObjectKind[]>([
   ["ignite", TABLE_VIEW_OBJECTS],
   ["ignite3", TABLE_VIEW_OBJECTS],
   ["tdengine", TABLE_VIEW_OBJECTS],
+  ["cnosdb", TABLE_VIEW_OBJECTS],
   ["iotdb", TABLE_VIEW_OBJECTS],
   ["neo4j", TABLE_VIEW_OBJECTS],
   ["nebula", TABLE_VIEW_OBJECTS],
@@ -202,8 +233,16 @@ export function schemaDiffRoutineObjectTypesIntersection(sourceDbType?: Database
 
 export function sidebarObjectKindsForDatabase(dbType?: DatabaseType, compatibilityMode?: string): SidebarObjectKind[] {
   if (!dbType) return [...TABLE_VIEW_OBJECTS];
-  if (dbType === "opengauss" && compatibilityMode?.trim().toUpperCase() === "A") return [...OPENGAUSS_A_OBJECTS];
-  if (dbType === "kingbase" && compatibilityMode?.trim().toLowerCase() === "oracle") return [...KINGBASE_ORACLE_OBJECTS];
+  const mode = compatibilityMode?.trim().toUpperCase();
+  const inOracleMode = mode === "A";
+  if (dbType === "opengauss" && inOracleMode) return [...OPENGAUSS_A_OBJECTS];
+  // The Vastbase agent reports both the server's raw value (A, O, ORA, ORACLE)
+  // and, for connections that already normalised it, "oracle".
+  if (dbType === "vastbase" && (inOracleMode || mode === "O" || mode === "ORA" || mode === "ORACLE")) {
+    return [...VASTBASE_A_OBJECTS];
+  }
+  // KES 报告的兼容模式可能是 "oracle"（已归一化）或服务端原值 A/ORA/ORACLE。
+  if (dbType === "kingbase" && (inOracleMode || mode === "O" || mode === "ORA" || mode === "ORACLE")) return [...KINGBASE_ORACLE_OBJECTS];
   return DATABASE_TYPE_OBJECTS.get(dbType) ?? [...ROUTINE_OBJECTS];
 }
 

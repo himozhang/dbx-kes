@@ -1,12 +1,22 @@
+import { isInternalDorisCatalog, normalizeDorisExternalCatalogName } from "@/lib/database/databaseFeatureSupport";
 import type { SqlCompletionContext, SqlCompletionItem } from "@/lib/sql/sqlCompletion";
 import { currentExecutableStatementRange, executableStatementRanges } from "@/lib/sql/sqlStatementRanges";
-import type { DatabaseType } from "@/types/database";
+import type { CatalogInfo, DatabaseType } from "@/types/database";
 
 export interface SqlCompletionTableLookupTarget {
   database: string;
   schema?: string;
   filter: string;
   qualifierDatabase?: string;
+  catalog?: string;
+  /** True when `catalog` came from an explicit SQL catalog qualifier (even if normalized to undefined for an internal catalog). */
+  hasExplicitCatalog?: boolean;
+}
+
+export interface SqlCompletionCatalogDatabaseLookupTarget {
+  catalog: string;
+  externalCatalog?: string;
+  alsoMatchesCurrentCatalogDatabase: boolean;
 }
 
 export interface SqlCompletionRoutineLookupTarget {
@@ -57,10 +67,13 @@ export function sqlServerUseDatabaseFromStatement(statement: string): string | u
 /**
  * 方言里 `USE <db>` 会把会话切到另一个库，DBX 的标签库名应当跟着走（#9941）。
  *
- * 只列出已经确认过这一语义的方言：MySQL 及其 wire-protocol 家族。SQL Server 由
+ * 只列出已经确认过这一语义的方言：MySQL 及其 wire-protocol 家族，以及
+ * ClickHouse——它的 HTTP 接口无会话，服务端 `USE` 不影响后续请求，但每个请求
+ * 都带 `database=` 参数，所以「USE 成功后切换标签库」正是让后续查询落到
+ * 目标库的唯一途径（#14798）。SQL Server 由
  * `sqlServerUseDatabaseFromStatement` 单独处理（它还接受 `[db]` 括号标识符）。
  */
-const USE_DATABASE_SWITCH_DIALECTS: ReadonlySet<DatabaseType> = new Set<DatabaseType>(["mysql", "doris", "starrocks", "goldendb", "gbase"]);
+const USE_DATABASE_SWITCH_DIALECTS: ReadonlySet<DatabaseType> = new Set<DatabaseType>(["mysql", "doris", "starrocks", "goldendb", "gbase", "clickhouse"]);
 
 export function switchesDatabaseWithUseStatement(databaseType: DatabaseType | null | undefined): boolean {
   return !!databaseType && USE_DATABASE_SWITCH_DIALECTS.has(databaseType);
@@ -273,18 +286,68 @@ export function resolveSqlCompletionSchemaLookupDatabase(options: {
   return findCaseSensitiveName(options.knownDatabases, qualifierParts[0]!);
 }
 
+export function resolveSqlCompletionCatalogDatabaseLookupTarget(options: {
+  supportsCatalogDatabaseQualifier?: boolean;
+  completionContext: Pick<SqlCompletionContext, "qualifier" | "qualifierParts" | "suggestTables" | "insertTable">;
+  knownCatalogs?: readonly Pick<CatalogInfo, "name" | "catalog_type">[];
+  knownCurrentCatalogDatabases?: readonly string[];
+}): SqlCompletionCatalogDatabaseLookupTarget | undefined {
+  const { completionContext } = options;
+  if (!options.supportsCatalogDatabaseQualifier || !completionContext.suggestTables || completionContext.insertTable) return undefined;
+  const qualifier = completionContext.qualifier?.trim();
+  const qualifierParts = completionContext.qualifierParts?.filter(Boolean) ?? qualifier?.split(".").filter(Boolean) ?? [];
+  if (qualifierParts.length !== 1) return undefined;
+  const rawQualifier = qualifierParts[0]!;
+  const matchedCatalog = options.knownCatalogs?.find((catalog) => catalog.name.toLowerCase() === rawQualifier.toLowerCase());
+  if (matchedCatalog) {
+    return {
+      catalog: matchedCatalog.name,
+      externalCatalog: isInternalDorisCatalog(matchedCatalog.catalog_type, matchedCatalog.name) ? undefined : matchedCatalog.name,
+      alsoMatchesCurrentCatalogDatabase: !!findExactName(options.knownCurrentCatalogDatabases, rawQualifier),
+    };
+  }
+  if (!options.knownCatalogs?.length) {
+    const lower = rawQualifier.toLowerCase();
+    if (lower === "default_catalog" || lower === "internal") {
+      return {
+        catalog: rawQualifier,
+        externalCatalog: undefined,
+        alsoMatchesCurrentCatalogDatabase: !!findExactName(options.knownCurrentCatalogDatabases, rawQualifier),
+      };
+    }
+  }
+  return undefined;
+}
+
 export function resolveSqlCompletionTableLookupTarget(options: {
   databaseType?: DatabaseType;
   currentDatabase: string;
   currentSchema?: string;
+  currentCatalog?: string;
   supportsDatabaseQualifier: boolean;
   supportsDatabaseSchemaQualifier?: boolean;
-  completionContext: Pick<SqlCompletionContext, "qualifier" | "qualifierParts" | "prefix" | "suggestTables" | "insertTable">;
+  supportsCatalogDatabaseQualifier?: boolean;
+  completionContext: Pick<SqlCompletionContext, "qualifier" | "qualifierParts" | "qualifierQuoted" | "prefix" | "prefixQuoted" | "suggestTables" | "insertTable">;
   knownDatabases?: readonly string[];
+  knownCatalogs?: readonly Pick<CatalogInfo, "name" | "catalog_type">[];
+  knownCatalogDatabases?: readonly string[];
 }): SqlCompletionTableLookupTarget {
   const { completionContext } = options;
   const qualifier = completionContext.qualifier?.trim();
   const qualifierParts = completionContext.qualifierParts?.filter(Boolean) ?? qualifier?.split(".").filter(Boolean) ?? [];
+  if (options.supportsCatalogDatabaseQualifier && completionContext.suggestTables && !completionContext.insertTable && qualifierParts.length >= 2) {
+    const catalogQualifier = qualifierParts[qualifierParts.length - 2]!;
+    const databaseQualifier = qualifierParts[qualifierParts.length - 1]!;
+    const catalog = normalizeDorisExternalCatalogName(catalogQualifier, options.knownCatalogs);
+    const database = findExactName(options.knownCatalogDatabases, databaseQualifier) ?? databaseQualifier;
+    return {
+      database,
+      catalog,
+      hasExplicitCatalog: true,
+      filter: completionContext.prefix,
+      qualifierDatabase: database,
+    };
+  }
   if (options.supportsDatabaseSchemaQualifier && completionContext.suggestTables && !completionContext.insertTable && qualifierParts.length >= 2) {
     const databaseQualifier = qualifierParts[qualifierParts.length - 2]!;
     const schema = qualifierParts[qualifierParts.length - 1]!;
@@ -296,6 +359,16 @@ export function resolveSqlCompletionTableLookupTarget(options: {
       qualifierDatabase: database,
     };
   }
+  // HANA folds unquoted identifiers to uppercase, but JDBC metadata patterns
+  // match the stored spelling. Keep quoted tokens and the selected schema exact.
+  if (options.databaseType === "saphana" && completionContext.suggestTables) {
+    return {
+      database: options.currentDatabase,
+      schema: qualifier ? (completionContext.qualifierQuoted?.[0] ? qualifier.replaceAll('""', '"') : qualifier.toUpperCase()) : options.currentSchema,
+      filter: completionContext.prefixQuoted ? completionContext.prefix.replaceAll('""', '"') : completionContext.prefix.toUpperCase(),
+    };
+  }
+
   const qualifierIsDatabase = options.supportsDatabaseQualifier && !!qualifier && completionContext.suggestTables && !completionContext.insertTable;
 
   if (qualifierIsDatabase) {
@@ -303,17 +376,21 @@ export function resolveSqlCompletionTableLookupTarget(options: {
     // database.table. Do not block table completion on a separate database-list
     // request when the user already typed the database qualifier.
     const database = findExactName(options.knownDatabases, qualifier) ?? qualifier;
+    const inheritedCatalog = options.supportsCatalogDatabaseQualifier ? normalizeDorisExternalCatalogName(options.currentCatalog, options.knownCatalogs) : undefined;
     return {
       database,
       filter: completionContext.prefix,
       qualifierDatabase: database,
+      ...(options.supportsCatalogDatabaseQualifier ? { catalog: inheritedCatalog } : {}),
     };
   }
 
+  const inheritedCatalog = options.supportsCatalogDatabaseQualifier ? normalizeDorisExternalCatalogName(options.currentCatalog, options.knownCatalogs) : undefined;
   return {
     database: options.currentDatabase,
-    schema: qualifier && completionContext.suggestTables ? qualifier : options.currentSchema,
+    schema: qualifier && completionContext.suggestTables ? (options.databaseType === "postgres" && !completionContext.qualifierQuoted?.[0] ? qualifier.toLowerCase() : qualifier) : options.currentSchema,
     filter: qualifier && completionContext.suggestTables ? completionContext.prefix : qualifier || completionContext.prefix,
+    ...(options.supportsCatalogDatabaseQualifier ? { catalog: inheritedCatalog } : {}),
   };
 }
 

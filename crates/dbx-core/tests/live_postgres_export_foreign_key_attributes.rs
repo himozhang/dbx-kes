@@ -121,6 +121,9 @@ async fn live_postgres_export_preserves_foreign_key_actions_and_deferral() {
             snapshot_session_id: None,
             batch_size: 1000,
             split_max_mb: None,
+            row_limit_per_table: None,
+            row_limit_sort_column: None,
+            row_limit_sort_descending: false,
         },
         |_| {},
     )
@@ -139,6 +142,7 @@ async fn live_postgres_export_preserves_foreign_key_actions_and_deferral() {
         skip_relational_constraints: false,
         failure_log_enabled: true,
         resolve_includes: false,
+        mysql_disable_autocommit: false,
         encoding: Default::default(),
     };
     dbx_core::sql_file_import::execute_sql_file_path(

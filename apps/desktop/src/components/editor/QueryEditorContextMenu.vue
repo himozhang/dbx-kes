@@ -29,11 +29,18 @@ import {
   Scissors,
   Search,
   Sparkles,
+  SquareCode,
+  SquarePlay,
   Table2,
   TextSelect,
   Trash2,
   UnfoldVertical,
+  Undo2,
+  Redo2,
+  Ungroup,
   WandSparkles,
+  FileDiff,
+  ListPlus,
 } from "@lucide/vue";
 import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import { canFormatSqlForDatabaseType } from "@/lib/sql/sqlFormatter";
@@ -51,23 +58,39 @@ export interface QueryEditorContextMenuState {
   databaseType: QueryEditorProps["databaseType"];
   selectedSql: string;
   executableSql: string;
+  hasExecutionSelection?: boolean;
   previewContextSql: string;
+  viewDraftSql?: string;
   contextObjectTarget: SqlObjectNavigationTarget | null;
+  canImportTableData?: boolean;
   shortcuts: ShortcutSettings;
   expandSelectStar: (() => void) | undefined;
+  renameAlias?: (() => void) | undefined;
   canExplain?: boolean;
   hasContent?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
   canDebugPlSql?: boolean;
+  showExecuteScriptFromHere?: boolean;
+  canExecuteScriptFromHere?: boolean;
+  canDefineCodeBlock?: boolean;
+  activeCodeBlock?: { name: string; executable: boolean; headerFrom: number } | null;
 }
 
 export interface QueryEditorContextMenuActions {
   debugPlSqlFromContextMenu?: () => void;
   executeFromContextMenu: () => void;
   executeAllFromContextMenu?: () => void;
+  executeAllWithoutClientTimeout?: () => void;
+  executeScriptFromContextPosition?: () => void;
+  executeCodeBlockFromContextMenu?: (headerFrom: number) => void;
+  defineCodeBlockFromContextMenu?: () => void;
+  removeCodeBlockFromContextMenu?: (headerFrom: number) => void;
   executeInNewResultTabFromContextMenu: () => void;
   explainFromContextMenu?: () => void;
   requestPreviewChanges: (sql?: string) => void;
   exportQueryFromContextMenu: (format: "csv" | "xlsx" | "txt") => void;
+  createViewDraft?: (sql: string) => void;
   toggleCommentFromContextMenu: () => void;
   toggleBlockCommentFromContextMenu: () => void;
   formatCurrentSql: () => void;
@@ -80,6 +103,7 @@ export interface QueryEditorContextMenuActions {
   convertSelectedSqlCase: (mode: SqlSelectionCaseMode) => void;
   convertSelectedNamingStyle: () => void;
   openDelimitedListDialog: () => void;
+  openSnippetQuickAddDialog: () => void;
   addNextSelectionOccurrenceFromContextMenu: () => void;
   selectAllSelectionOccurrencesFromContextMenu: () => void;
   openFindReplaceFromContextMenu: () => void;
@@ -89,10 +113,13 @@ export interface QueryEditorContextMenuActions {
   selectAllSqlFromContextMenu: () => void;
   emitContextObjectAction: (action: QueryContextObjectAction) => void;
   openCodeSnapshot: () => void;
+  openClipboardCompare: () => void;
   sendSelectionToAi: () => void;
   toggleFoldFromContextMenu?: () => void;
   foldAllFromContextMenu?: () => void;
   unfoldAllFromContextMenu?: () => void;
+  undoFromContextMenu?: () => void;
+  redoFromContextMenu?: () => void;
 }
 
 const props = defineProps<{ getState: () => QueryEditorContextMenuState; actions: QueryEditorContextMenuActions }>();
@@ -128,6 +155,14 @@ function contextObjectMenuItem(action: QueryContextObjectAction, target: SqlObje
         disabled,
         icon: PencilRuler,
       };
+    case "import-data":
+      return {
+        sidebarActionId: `editor.object.${action}`,
+        label: t("contextMenu.importData"),
+        action: () => props.actions.emitContextObjectAction(action),
+        disabled: disabled || (target?.type != null && target.type !== "table"),
+        icon: Download,
+      };
     case "edit-view":
       return {
         sidebarActionId: `editor.object.${action}`,
@@ -161,10 +196,14 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   const shortcuts = normalizeShortcutSettings(state.shortcuts);
   const canCopySelectedSql = state.selectedSql.length > 0;
   const canExecuteContextSql = state.executableSql.trim().length > 0;
-  const executeContextMenuLabel = t(state.selectedSql.trim().length > 0 ? "editor.contextMenu.executeSelection" : "editor.contextMenu.executeCurrent");
+  const executeContextMenuLabel = t((state.hasExecutionSelection ?? state.selectedSql.trim().length > 0) ? "editor.contextMenu.executeSelection" : "editor.contextMenu.executeCurrent");
+  const canImportTableData = Boolean(state.canImportTableData && !state.readOnly && !state.hideExecutionControls && state.contextObjectTarget?.name && (state.contextObjectTarget.type == null || state.contextObjectTarget.type === "table"));
   // The menu closes before running its action, so retain this right-click's
   // resolved target instead of reading state after the close handler runs.
   const expandSelectStar = state.expandSelectStar;
+  const activeCodeBlock = state.activeCodeBlock;
+  const activeCodeBlockLabel = activeCodeBlock?.name ? t("editor.contextMenu.executeCodeBlockNamed", { name: activeCodeBlock.name.length > 32 ? `${activeCodeBlock.name.slice(0, 31)}…` : activeCodeBlock.name }) : t("editor.contextMenu.executeCodeBlock");
+  const renameAlias = state.renameAlias;
   return [
     ...(state.hideExecutionControls
       ? []
@@ -177,6 +216,9 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             icon: Play,
             shortcut: shortcuts.executeSql,
           },
+          ...(state.showExecuteScriptFromHere && actions.executeScriptFromContextPosition
+            ? [{ sidebarActionId: "editor.contextMenu.executeScriptFromHere", label: t("editor.contextMenu.executeScriptFromHere"), action: actions.executeScriptFromContextPosition, disabled: !state.canExecuteScriptFromHere, icon: FastForward }]
+            : []),
           ...(actions.executeAllFromContextMenu
             ? [
                 {
@@ -186,6 +228,28 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
                   disabled: !canExecuteContextSql,
                   icon: FastForward,
                   shortcut: shortcuts.executeAllSql,
+                },
+              ]
+            : []),
+          ...(actions.executeAllWithoutClientTimeout
+            ? [
+                {
+                  sidebarActionId: "toolbar.executeAllSqlNoTimeout",
+                  label: t("editor.contextMenu.executeAllWithoutTimeout"),
+                  action: actions.executeAllWithoutClientTimeout,
+                  disabled: !canExecuteContextSql,
+                  icon: FastForward,
+                },
+              ]
+            : []),
+          ...(activeCodeBlock && actions.executeCodeBlockFromContextMenu
+            ? [
+                {
+                  sidebarActionId: "editor.contextMenu.executeCodeBlock",
+                  label: activeCodeBlockLabel,
+                  action: () => actions.executeCodeBlockFromContextMenu?.(activeCodeBlock.headerFrom),
+                  disabled: !activeCodeBlock.executable,
+                  icon: SquarePlay,
                 },
               ]
             : []),
@@ -213,6 +277,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             disabled: !state.previewContextSql,
             icon: Eye,
           },
+          ...(state.viewDraftSql && actions.createViewDraft ? [{ sidebarActionId: "editor.contextMenu.createViewDraft", label: t("editor.contextMenu.createViewDraft"), action: () => actions.createViewDraft?.(state.viewDraftSql!), icon: FileCode }] : []),
           {
             sidebarActionId: "editor.contextMenu.export",
             label: t("editor.contextMenu.export"),
@@ -225,7 +290,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             ],
           },
         ]),
-    ...queryContextObjectActions(state.contextObjectTarget?.type).map((action) => contextObjectMenuItem(action, state.contextObjectTarget)),
+    ...queryContextObjectActions(state.contextObjectTarget?.type, { canImportData: canImportTableData }).map((action) => contextObjectMenuItem(action, state.contextObjectTarget)),
     {
       sidebarActionId: "editor.contextMenu.expandSelectStar",
       label: t("editor.contextMenu.expandSelectStar"),
@@ -233,6 +298,14 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       disabled: !expandSelectStar,
       icon: Table2,
       shortcut: shortcuts.expandSelectStar,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.renameAlias",
+      label: t("editor.contextMenu.renameAlias"),
+      action: () => renameAlias?.(),
+      disabled: !renameAlias,
+      icon: Pencil,
+      shortcut: shortcuts.renameSqlAlias,
     },
     { label: "", separator: true },
     {
@@ -251,6 +324,28 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       icon: MessageSquareText,
       shortcut: shortcuts.toggleBlockComment,
     },
+    ...(actions.defineCodeBlockFromContextMenu
+      ? [
+          {
+            sidebarActionId: "editor.contextMenu.defineCodeBlock",
+            label: t("editor.contextMenu.defineCodeBlock"),
+            action: () => actions.defineCodeBlockFromContextMenu?.(),
+            disabled: state.readOnly || !state.canDefineCodeBlock,
+            icon: SquareCode,
+          },
+        ]
+      : []),
+    ...(activeCodeBlock && actions.removeCodeBlockFromContextMenu
+      ? [
+          {
+            sidebarActionId: "editor.contextMenu.removeCodeBlock",
+            label: t("editor.contextMenu.removeCodeBlock"),
+            action: () => actions.removeCodeBlockFromContextMenu?.(activeCodeBlock.headerFrom),
+            disabled: state.readOnly,
+            icon: Ungroup,
+          },
+        ]
+      : []),
     {
       sidebarActionId: "editor.format",
       label: canCopySelectedSql ? t("editor.contextMenu.formatSelectionSql") : t("toolbar.formatSql"),
@@ -293,6 +388,22 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
           shortcut: shortcuts.unfoldAll,
         },
       ],
+    },
+    {
+      sidebarActionId: "editor.contextMenu.undo",
+      label: t("settings.shortcutUndo"),
+      action: () => actions.undoFromContextMenu?.(),
+      disabled: !state.canUndo,
+      icon: Undo2,
+      shortcut: shortcuts.undo,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.redo",
+      label: t("settings.shortcutRedo"),
+      action: () => actions.redoFromContextMenu?.(),
+      disabled: !state.canRedo,
+      icon: Redo2,
+      shortcut: shortcuts.redo,
     },
     {
       sidebarActionId: "editor.contextMenu.copySelection",
@@ -339,6 +450,13 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       action: actions.pasteClipboardSqlRestoringSource,
       disabled: state.readOnly,
       icon: WandSparkles,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.compareWithClipboard",
+      label: t("editor.contextMenu.compareWithClipboard"),
+      action: actions.openClipboardCompare,
+      disabled: !state.hasContent,
+      icon: FileDiff,
     },
     {
       sidebarActionId: "editor.contextMenu.sendToAi",
@@ -389,6 +507,15 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       disabled: state.readOnly || !canCopySelectedSql,
       icon: List,
       shortcut: shortcuts.convertSelectionToDelimited,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.addSnippet",
+      // Saves editor content as a snippet (settings persist immediately); the
+      // selection, if any, only prefills the body — no editor text is touched,
+      // so it stays available in read-only editors too.
+      label: t("editor.contextMenu.addSnippet"),
+      action: actions.openSnippetQuickAddDialog,
+      icon: ListPlus,
     },
     {
       sidebarActionId: "editor.contextMenu.addNextSelectionOccurrence",

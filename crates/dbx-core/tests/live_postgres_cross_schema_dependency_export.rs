@@ -112,6 +112,7 @@ async fn replay(state: &AppState, id: &str, database: &str, path: &Path) -> Resu
             skip_relational_constraints: false,
             failure_log_enabled: false,
             resolve_includes: false,
+            mysql_disable_autocommit: false,
             encoding: Default::default(),
         },
         path,
@@ -222,6 +223,9 @@ impl LiveCase {
             snapshot_session_id: None,
             batch_size: 1,
             split_max_mb: None,
+            row_limit_per_table: None,
+            row_limit_sort_column: None,
+            row_limit_sort_descending: false,
         }
     }
 

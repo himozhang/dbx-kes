@@ -104,7 +104,20 @@ Var DbxDirectoryProbeError
 Var DbxFailedFile
 Var DbxWriteFailureAction
 
-Name "${PRODUCTNAME}"
+; The fixed-runtime build advertises the legacy systems it targets. Registry
+; keys, install dir and shortcuts keep using ${PRODUCTNAME}, which stays stable
+; across packages (Tauri rejects "/" in productName, so the bundle-wide name
+; cannot carry "Windows 7 / Server 2008 R2+").
+!if "${INSTALLWEBVIEW2MODE}" != ""
+  !define DBX_WINDOW_TITLE "${PRODUCTNAME}"
+!else if "${ARCH}" == "x64"
+  !define DBX_WINDOW_TITLE "${PRODUCTNAME} - Windows 7 / Server 2008 R2+"
+!endif
+!ifndef DBX_WINDOW_TITLE
+  !define DBX_WINDOW_TITLE "${PRODUCTNAME}"
+!endif
+
+Name "${DBX_WINDOW_TITLE}"
 BrandingText "${COPYRIGHT}"
 OutFile "${OUTFILE}"
 
@@ -254,7 +267,15 @@ Function PageReinstall
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
   ${Else}
+    ; Only substitute a promoted display version. Older installers can
+    ; leave a stale DBXBuildVersion behind when installed over a newer one.
     ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ReadRegStr $R1 SHCTX "${UNINSTKEY}" "DBXBuildVersion"
+    StrLen $R2 "$R0-beta."
+    StrCpy $R2 $R1 $R2
+    ${If} $R2 == "$R0-beta."
+      StrCpy $R0 $R1
+    ${EndIf}
   ${EndIf}
   ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
 
@@ -529,9 +550,9 @@ LangString dbxFileWriteError ${LANG_TRADCHINESE} "$DbxFailedFile$\r$\n$\r$\n$(db
 LangString dbxManualInstallFallback ${LANG_ENGLISH} "Yes: open the installer folder and exit. No: retry. Cancel: stop installation."
 LangString dbxManualInstallFallback ${LANG_SIMPCHINESE} "“是”：打开安装包目录并退出；“否”：重试；“取消”：停止安装。"
 LangString dbxManualInstallFallback ${LANG_TRADCHINESE} "「是」：開啟安裝套件目錄並結束；「否」：重試；「取消」：停止安裝。"
-LangString dbxWin7InstallerRequired ${LANG_ENGLISH} "This installer does not support Windows 7 or Windows Server 2012 R2.$\r$\n$\r$\nPlease use the dedicated Windows 7 / Server 2012 R2 package instead.$\r$\n$\r$\nOpen the download now?"
-LangString dbxWin7InstallerRequired ${LANG_SIMPCHINESE} "此安装包不支持 Windows 7 或 Windows Server 2012 R2。$\r$\n$\r$\n请改用 Windows 7 / Server 2012 R2 专用包。$\r$\n$\r$\n是否立即打开下载地址？"
-LangString dbxWin7InstallerRequired ${LANG_TRADCHINESE} "此安裝套件不支援 Windows 7 或 Windows Server 2012 R2。$\r$\n$\r$\n請改用 Windows 7 / Server 2012 R2 專用套件。$\r$\n$\r$\n是否立即開啟下載網址？"
+LangString dbxWin7InstallerRequired ${LANG_ENGLISH} "This installer needs Windows 10 or later. For Windows 7 or Windows Server 2008 R2 and later, use the dedicated Windows 7 / Server 2008 R2+ package.$\r$\n$\r$\nOpen the download now?"
+LangString dbxWin7InstallerRequired ${LANG_SIMPCHINESE} "此安装包需要 Windows 10 或更高版本。Windows 7 与 Windows Server 2008 R2 及以上请使用 Windows 7 / Server 2008 R2+ 专用包。$\r$\n$\r$\n是否立即打开下载地址？"
+LangString dbxWin7InstallerRequired ${LANG_TRADCHINESE} "此安裝套件需要 Windows 10 或更新版本。Windows 7 與 Windows Server 2008 R2 及以上請改用 Windows 7 / Server 2008 R2+ 專用套件。$\r$\n$\r$\n是否立即開啟下載網址？"
 FileErrorText "$(dbxFileWriteErrorNoIgnore)" "$(dbxFileWriteErrorNoIgnore)"
 
 LangString dbxElevationFailed ${LANG_ENGLISH} "Administrator permission is required to install DBX in this folder. Permission was denied or the elevated installer could not be started."
@@ -540,6 +561,9 @@ LangString dbxElevationFailed ${LANG_TRADCHINESE} "安裝到此目錄需要系�
 LangString dbxElevationUserMismatch ${LANG_ENGLISH} "Please approve elevation using the same Windows account that started this installer, so DBX keeps its installation and shortcuts in the correct user profile."
 LangString dbxElevationUserMismatch ${LANG_SIMPCHINESE} "请使用启动安装程序的同一个 Windows 账户授权提权，以确保 DBX 的安装信息和快捷方式保留在正确的用户配置中。"
 LangString dbxElevationUserMismatch ${LANG_TRADCHINESE} "請使用啟動安裝程式的同一個 Windows 帳戶授權提升權限，以確保 DBX 的安裝資訊和捷徑保留在正確的使用者設定中。"
+LangString dbxInstallDirUnavailable ${LANG_ENGLISH} "The selected installation folder is unavailable. Check that the drive is accessible and try again."
+LangString dbxInstallDirUnavailable ${LANG_SIMPCHINESE} "无法访问所选安装目录。请确认驱动器可用后重试。"
+LangString dbxInstallDirUnavailable ${LANG_TRADCHINESE} "無法存取所選安裝目錄。請確認磁碟機可用後重試。"
 
 Function DbxUpdateElevationStatus
   ; Compact support code: A=admin, E=elevation state, F/D=access prechecks.
@@ -710,8 +734,19 @@ Function DbxEnsureInstallAccess
     StrCpy $3 $PROFILE
     ; /D must be last and unquoted (NSIS consumes the rest of the command).
     ; Internal flags precede /ARGS so application arguments stay intact.
-    ClearErrors
-    ExecShell "runas" "$EXEPATH" '/DBX_ELEVATED /DBX_PROFILE="$3" /DBX_LANG=$LANGUAGE $2 /D=$INSTDIR'
+    ; The extra handoff flags can push an otherwise valid update over the
+    ; NSIS string limit. Refuse a truncated destination, including the space,
+    ; quotes around the executable path and terminating NUL in the budget.
+    StrLen $0 '/DBX_ELEVATED /DBX_PROFILE="$3" /DBX_LANG=$LANGUAGE $2 /D=$INSTDIR'
+    StrLen $1 "$EXEPATH"
+    IntOp $0 $0 + $1
+    IntOp $0 $0 + 4
+    ${If} $0 > ${NSIS_MAX_STRLEN}
+      SetErrors
+    ${Else}
+      ClearErrors
+      ExecShell "runas" "$EXEPATH" '/DBX_ELEVATED /DBX_PROFILE="$3" /DBX_LANG=$LANGUAGE $2 /D=$INSTDIR'
+    ${EndIf}
     ${If} ${Errors}
       StrCpy $DbxElevationCode 4
       MessageBox MB_OK|MB_ICONSTOP "$(dbxElevationFailed)$\r$\n$\r$\n$(dbxInstallDiagnostics)" /SD IDOK
@@ -752,6 +787,22 @@ Function .onInit
     ${EndIf}
   ${EndIf}
 
+  ; NSIS discards an invalid /D before .onInit, e.g. when an elevated
+  ; process cannot see a mapped drive. Never silently switch destinations.
+  ; Older updaters that supplied no /D still need normal directory discovery.
+  ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
+    ; Match only the first argument, never a value passed after /ARGS.
+    ${GetParameters} $0
+    StrLen $1 "/DBX_KEEP_DIR "
+    StrCpy $0 $0 $1
+    ${If} $0 == "/DBX_KEEP_DIR "
+    ${OrIf} $DbxElevated = 1
+      MessageBox MB_OK|MB_ICONSTOP "$(dbxInstallDirUnavailable)" /SD IDOK
+      SetErrorLevel 3
+      Quit
+    ${EndIf}
+  ${EndIf}
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -778,6 +829,7 @@ Function .onInit
   ; install an Evergreen WebView2 runtime to the fixed WebView2 109 bundle.
   !if "${INSTALLWEBVIEW2MODE}" != ""
     ${If} ${IsWin7}
+    ${OrIf} ${IsWin2008R2}
     ${OrIf} ${IsWin2012R2}
       ${If} ${Silent}
       ${OrIf} $PassiveMode = 1
@@ -790,7 +842,11 @@ Function .onInit
       Quit
 
       dbx_open_win7_installer:
-        ExecShell "open" "https://dl.dbxio.com/releases/v${VERSION}/DBX_${VERSION}_x64-win7-server2012r2-offline-setup.exe?v=${VERSION}"
+        ; Derive the releases root from the installer path so installers served
+        ; from mirrors or the GitHub release page download from the same host.
+        ${GetParent} "$EXEPATH" $0
+        ${GetParent} "$0" $0
+        ExecShell "open" "$0/v${VERSION}/DBX_${VERSION}_x64-win7-server2008r2-offline-setup.exe?from=${VERSION}"
         SetErrorLevel 1633
         Quit
     ${EndIf}
@@ -1023,6 +1079,7 @@ Section Install
   ; Registry information for add/remove programs
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
+  WriteRegStr SHCTX "${UNINSTKEY}" "DBXBuildVersion" "${VERSION}"
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""

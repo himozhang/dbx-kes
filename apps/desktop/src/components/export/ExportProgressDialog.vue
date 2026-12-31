@@ -3,9 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Loader2, CheckCircle2, XCircle, AlertCircle, Clock, FolderOpen, Minimize2, Wrench, X } from "@lucide/vue";
+import { Loader2, CheckCircle2, XCircle, AlertCircle, Clock, Download, FolderOpen, Minimize2, Wrench, X } from "@lucide/vue";
 import { useToast } from "@/composables/useToast";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { queryResultExportFileUrl } from "@/lib/backend/http";
 import { autoRevealExportedPathIfConfigured, revealExportedPath } from "@/lib/export/exportPath";
 import { translateBackendError } from "@/i18n/backend-errors";
 import { formatDataTransferDuration } from "@/composables/useExportTracker";
@@ -33,8 +34,10 @@ const props = defineProps<{
   rowsExported: number;
   totalRows: number | null;
   status: string;
+  runningMessage?: string;
   errorMessage: string | null;
   filePath?: string | null;
+  webQueryResultDownload?: { exportId: string; generation: string };
   startedAt?: number;
   finishedAt?: number;
   disableCancel?: boolean;
@@ -152,8 +155,8 @@ watch(
             <span>{{ t("exportProgress.preparingSnapshot") }}</span>
           </template>
           <template v-else-if="status === 'Running'">
-            <Loader2 class="h-4 w-4 animate-spin text-primary" />
-            <span>{{ t("exportProgress.fetching") }}</span>
+            <Loader2 class="h-4 w-4 shrink-0 animate-spin text-primary" />
+            <span>{{ runningMessage && rowsExported === 0 ? runningMessage : t("exportProgress.fetching") }}</span>
           </template>
           <template v-else-if="status === 'Writing'">
             <Loader2 class="h-4 w-4 animate-spin text-primary" />
@@ -197,6 +200,12 @@ watch(
           <Button v-if="canChangeQueryTimeout" variant="outline" size="sm" @click="emit('changeQueryTimeout')">
             <Wrench class="mr-1 h-3.5 w-3.5" />
             {{ t("editor.changeQueryTimeout") }}
+          </Button>
+          <Button v-if="status === 'Done' && webQueryResultDownload" as-child size="sm">
+            <a :href="queryResultExportFileUrl(webQueryResultDownload.exportId, webQueryResultDownload.generation)" download>
+              <Download class="mr-1 h-3.5 w-3.5" />
+              {{ t("exportProgress.downloadResult") }}
+            </a>
           </Button>
           <Button v-if="canRevealFile" size="sm" :disabled="isRevealing" @click="revealExportFile">
             <Loader2 v-if="isRevealing" class="mr-1 h-3.5 w-3.5 animate-spin" />

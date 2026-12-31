@@ -199,6 +199,10 @@ func newOracleThinConnector(params connectParams, fallback converters.IStringCon
 	if err != nil {
 		return nil, err
 	}
+	dsn, err = oraclePasswordChangeDSN(dsn, "")
+	if err != nil {
+		return nil, err
+	}
 	connector := go_ora.NewConnector(dsn)
 	if legacy != nil {
 		go_ora.SetStringConverter(connector, *legacy, nil)
@@ -206,7 +210,9 @@ func newOracleThinConnector(params connectParams, fallback converters.IStringCon
 	} else if fallback != nil {
 		go_ora.SetStringConverter(connector, fallback, nil)
 	}
-	return oracleQueryConnector{connector}, nil
+	// The NLS wrapper stays outermost so the session settings are applied to
+	// every physical connection this connector opens.
+	return newOracleNLSConnector(oracleQueryConnector{connector}), nil
 }
 
 type oracleLegacyConnector struct {

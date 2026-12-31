@@ -9,11 +9,55 @@ export type PreparedOracleRoutineSave = (() => Promise<OracleRoutineOperation>) 
 // source editor. Database readback alone must not release an unresolved write.
 const pendingSaves = new Map<string, { input: OracleRoutineSaveInput; operation: OracleRoutineOperation }>();
 
+/**
+ * The backend answers `executeOracleRoutineOperation` after at most 30s, whether or not
+ * its worker has finished: preflight readbacks, the DDL and the verification readback
+ * together routinely take longer than that on a slow catalog. The record is then still
+ * `running` — the write is in flight, not failed. Reporting that as a failure told the
+ * user "save failed" for a save that committed a few seconds later, and left the next
+ * click as a mere status check.
+ *
+ * So keep watching the original operation until its worker is done. This only reads the
+ * operation registry (no database round trip, never a replay); `unproven` is not waited
+ * on because nothing will ever move it.
+ *
+ * "Done" is not the same as "left `running`": the worker records an acknowledged write as
+ * terminal with an empty readback the moment the DDL returns, then spends the long part
+ * reading the object back, and only then fills the readback in. Stopping at that record
+ * reports "not verified" for a save whose verification simply had not finished. A write
+ * that failed is terminal with its error already known, so it is reported right away.
+ */
+function operationStillInFlight(operation: OracleRoutineOperation): boolean {
+  if (operation.lifecycle === "running") return true;
+  return operation.lifecycle === "terminal" && operation.readback === null && operation.acknowledged && !operation.error;
+}
+
+const RUNNING_OPERATION_POLL_MS = 1500;
+const RUNNING_OPERATION_MAX_WAIT_MS = 5 * 60 * 1000;
+
+async function settleRunningOperation(operation: OracleRoutineOperation): Promise<OracleRoutineOperation> {
+  const deadline = Date.now() + RUNNING_OPERATION_MAX_WAIT_MS;
+  let current = operation;
+  while (operationStillInFlight(current) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, RUNNING_OPERATION_POLL_MS));
+    try {
+      const observed = await api.observeOracleRoutineOperation(current.operationId, false);
+      if (!observed?.operation) break;
+      current = observed.operation;
+    } catch {
+      // The registry is unreachable; fall back to the pending report for this ID.
+      break;
+    }
+  }
+  return current;
+}
+
 export class OracleRoutineWriteError extends Error {
   constructor(
     public readonly operationId: string,
     public readonly operation: OracleRoutineOperation | null,
     message: string,
+    public readonly matchesDraft = false,
   ) {
     super(message);
     this.name = "OracleRoutineWriteError";
@@ -24,7 +68,7 @@ export function oracleRoutineOperationVerified(operation: OracleRoutineOperation
   return operation.lifecycle === "terminal" && operation.dispatched && operation.acknowledged && operation.readback?.state === "verified";
 }
 
-export function requireVerifiedOracleRoutine(operation: OracleRoutineOperation): void {
+export function requireVerifiedOracleRoutine(operation: OracleRoutineOperation, matchesDraft = true): void {
   if (oracleRoutineOperationVerified(operation)) return;
   const pending = operation.lifecycle === "running" || operation.lifecycle === "unproven";
   const stateKey = operation.readback?.state === "invalid" ? "objects.routineReadbackInvalid" : operation.readback?.state === "missing" ? "objects.routineReadbackMissing" : operation.readback?.state === "definition-mismatch" ? "objects.routineReadbackMismatch" : null;
@@ -41,7 +85,7 @@ export function requireVerifiedOracleRoutine(operation: OracleRoutineOperation):
   ]
     .filter(Boolean)
     .join("\n");
-  throw new OracleRoutineWriteError(operation.operationId, operation, `${i18n.global.t(pending ? "objects.routineWritePending" : "objects.routineWriteUnverified", { operationId: operation.operationId })}${details ? `\n${details}` : ""}`);
+  throw new OracleRoutineWriteError(operation.operationId, operation, `${i18n.global.t(pending ? "objects.routineWritePending" : "objects.routineWriteUnverified", { operationId: operation.operationId })}${details ? `\n${details}` : ""}`, matchesDraft);
 }
 
 /** Prepare BEFORE production confirmation, execute the exact approved draft
@@ -84,9 +128,10 @@ export async function prepareOracleRoutineSourceSave(input: OracleRoutineSaveInp
           pendingSaves.delete(key);
           await releaseOracleRoutineOperations([pending.operation.operationId]);
         }
-        requireVerifiedOracleRoutine(observed.operation);
+        const matchesDraft = input.sql === pending.input.sql && input.identity.kind === pending.input.identity.kind;
+        requireVerifiedOracleRoutine(observed.operation, matchesDraft);
         // Reconciliation of the previous SQL must never mark a newer draft clean.
-        if (input.sql !== pending.input.sql || input.identity.kind !== pending.input.identity.kind) throw new OracleRoutineWriteError(pending.operation.operationId, observed.operation, i18n.global.t("objects.routineWriteDraftChanged"));
+        if (!matchesDraft) throw new OracleRoutineWriteError(pending.operation.operationId, observed.operation, i18n.global.t("objects.routineWriteDraftChanged"));
         return observed.operation;
       };
     }
@@ -124,6 +169,7 @@ export async function prepareOracleRoutineSourceSave(input: OracleRoutineSaveInp
         throw new OracleRoutineWriteError(approval.operationId, approval, i18n.global.t("objects.routineWritePending", { operationId: approval.operationId }));
       }
     }
+    operation = await settleRunningOperation(operation);
     if (pendingSaves.get(key)?.operation.operationId === approval.operationId) {
       if (operation.lifecycle === "terminal") {
         pendingSaves.delete(key);

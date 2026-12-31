@@ -1027,7 +1027,7 @@ pub(crate) fn start_watchdog<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         ));
         let outcome = wait_for_ready_or_failure(timeout, fast_fail_grace);
         if outcome == StartupWaitOutcome::Ready {
-            record("startup watchdog: main window became visible before the deadline");
+            record("startup watchdog: frontend became ready before the deadline");
             return;
         }
         let run_event_count = RUN_EVENT_COUNT.load(Ordering::Acquire);
@@ -1207,8 +1207,8 @@ fn deactivate_probe() {
     STARTUP_PROBE_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).lines.clear();
 }
 
-pub(crate) fn mark_frontend_ready(main_window_visible: bool) {
-    if !main_window_visible {
+pub(crate) fn mark_frontend_ready(main_window_visible: bool, started_in_tray: bool) {
+    if !main_window_visible && !started_in_tray {
         // Frontend readiness alone is not enough to declare startup healthy:
         // the WebView can load while the native window remains hidden.
         record("frontend ready but main window is not visible; keeping startup watchdog active");
@@ -1219,8 +1219,9 @@ pub(crate) fn mark_frontend_ready(main_window_visible: bool) {
     let profile = current_profile();
     let profile_index = current_profile_index();
     let keep_requested = env_flag(KEEP_STARTUP_LOG_ENV);
+    let presentation = if main_window_visible { "visible main window" } else { "main window in the tray" };
     record(format!(
-        "frontend ready with visible main window profile={profile_index} marker_mode={} recovery_attempt={} history={}",
+        "frontend ready with {presentation} profile={profile_index} marker_mode={} recovery_attempt={} history={}",
         MARKER_MODE.load(Ordering::Acquire),
         profile_index > 0,
         format_history(&std::env::var(COMPAT_HISTORY_ENV).unwrap_or_default())
@@ -1264,6 +1265,8 @@ const SUPPORT_CODE_MISSING_RUNTIME: &str = "DBX-STARTUP-001";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const SUPPORT_CODE_DAMAGED_RUNTIME: &str = "DBX-STARTUP-002";
 const SUPPORT_CODE_COMPAT_EXHAUSTED: &str = "DBX-STARTUP-003";
+#[cfg(target_os = "windows")]
+const SUPPORT_CODE_OUTDATED_RUNTIME: &str = "DBX-STARTUP-004";
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn startup_log_display_path() -> String {
@@ -1359,9 +1362,8 @@ fn show_webview2_runtime_dialog(damaged: bool) {
 #[allow(dead_code)]
 fn show_webview2_runtime_dialog(_damaged: bool) {}
 
-/// Failure dialog when every startup-compatibility profile failed (real AV
-/// blocking or another window-creation failure). No product names, no attempt
-/// list (both are in startup.log); one single log file and one action.
+/// Failure dialog when every compatibility profile failed. Suggest the bundled
+/// runtime as an alternative and offer to open the startup log.
 #[cfg(target_os = "windows")]
 fn show_compatibility_failure_message(_attempted_history: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON1, MB_ICONWARNING, MB_YESNO};
@@ -1413,6 +1415,23 @@ pub(crate) fn handle_damaged_webview2_runtime(runtime_version: Option<&str>) {
     ));
     persist_buffer();
     show_webview2_runtime_dialog(true);
+}
+
+/// The selected runtime is older than the minimum supported by the DBX UI.
+#[cfg(target_os = "windows")]
+pub(crate) fn handle_outdated_webview2_runtime(version: &str, minimum_major: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON1, MB_ICONWARNING, MB_YESNO};
+
+    record(format!(
+        "webview2 runtime is too old (version={version} minimum_major={minimum_major}) support_code={SUPPORT_CODE_OUTDATED_RUNTIME}; skipping startup compatibility profiles"
+    ));
+    persist_buffer();
+
+    let messages = crate::startup_messages::current();
+    let body = messages.render_outdated_runtime(version, minimum_major, &startup_log_display_path());
+    if windows_message_box(messages.title, &body, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1) == IDYES {
+        open_browser_url(messages.download_page_url);
+    }
 }
 
 /// The machine has no usable WebView2 runtime.

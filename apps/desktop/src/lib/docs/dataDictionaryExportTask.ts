@@ -3,8 +3,23 @@ import { useExportTracker } from "@/composables/useExportTracker";
 import { emptyAnnotations } from "@/docs/annotationEdits";
 import type { SchemaSnapshot, SnapshotWarning } from "@/docs/types";
 import { uuid } from "@/lib/common/utils";
-import { exportBlockedBySkippedTables, objectKey, orderDictionaryTables, warningsForSelection, type DataDictionaryLabels, type DictionaryLayout, type DictionaryObjectRef, type DictionaryTable } from "./dataDictionary";
+import type { JdbcDialectConnection } from "@/lib/database/jdbcDialect";
+import {
+  dictionaryCatalogDatabaseType,
+  dictionaryCatalogScopes,
+  exportBlockedBySkippedTables,
+  displayDictionaryTables,
+  objectKey,
+  orderDictionaryTables,
+  warningsForSelection,
+  type DictionaryExportFormat,
+  type DictionaryLayout,
+  type DictionaryObjectRef,
+  type DictionaryTable,
+} from "./dataDictionary";
 import { renderDataDictionaryPdf } from "./renderDataDictionaryPdf";
+import type { DictionaryHtmlOptions, DictionaryTabularLabels } from "./renderDataDictionaryTabular";
+import { collectDictionaryHtmlCatalog } from "./dataDictionaryHtmlCatalog";
 import { saveDataDictionaryFile } from "./saveDataDictionaryFile";
 
 export interface DictionaryExportRequest {
@@ -14,7 +29,10 @@ export interface DictionaryExportRequest {
   objects: DictionaryObjectRef[];
   snapshot?: SchemaSnapshot | null;
   layout: DictionaryLayout;
-  labels: DataDictionaryLabels;
+  labels: DictionaryTabularLabels;
+  format?: DictionaryExportFormat;
+  connection?: JdbcDialectConnection;
+  html?: Omit<DictionaryHtmlOptions, "catalog" | "showTriggerCount" | "showRoutineCount">;
   outputPath: string;
   overwrite: boolean;
   continueOnError: boolean;
@@ -105,10 +123,30 @@ export function startDataDictionaryExport(request: DictionaryExportRequest): boo
       if (!tables.length) throw new Error("No selected objects could be collected");
       tracker.updateDataDictionaryTask(id, { dictionaryPhase: "generating", dictionaryCurrent: "" });
       // Worker messages cannot clone Vue proxies; capture only serializable metadata.
-      const ordered = JSON.parse(JSON.stringify(orderDictionaryTables(tables, order))) as DictionaryTable[];
-      const bytes = await renderDataDictionaryPdf(ordered, request.labels, request.layout, request.continueOnError ? warnings : []);
+      const ordered = displayDictionaryTables(JSON.parse(JSON.stringify(orderDictionaryTables(tables, order))) as DictionaryTable[], request.connection?.db_type);
+      const format = request.format ?? "pdf";
+      const tabularOptions = { title: request.layout.title, includeIndexesAndForeignKeys: request.layout.includeIndexesAndForeignKeys, warnings: request.continueOnError ? warnings : [] };
+      let bytes: Uint8Array;
+      if (format === "pdf") {
+        bytes = await renderDataDictionaryPdf(ordered, request.labels, request.layout, tabularOptions.warnings);
+      } else {
+        const { renderDataDictionaryTabular } = await import("./renderDataDictionaryTabular");
+        if (format === "html") {
+          if (!request.html) throw new Error("HTML dictionary labels are missing");
+          const { catalogLabels } = request.html;
+          const scopes = dictionaryCatalogScopes(dictionaryCatalogDatabaseType(request.connection), request.databases, request.schemas);
+          const catalog = await collectDictionaryHtmlCatalog(request.connectionId, request.connection, ordered, scopes, (scope, error, source) => {
+            if (!request.continueOnError) throw error;
+            const section = source === "triggers" ? catalogLabels.TRIGGER : [catalogLabels.PROCEDURE, catalogLabels.FUNCTION].join(" / ");
+            warnings.push(`${scope} · ${section} — ${error instanceof Error ? error.message : String(error)}`);
+          });
+          bytes = renderDataDictionaryTabular("html", ordered, request.labels, { ...tabularOptions, html: { ...request.html, ...catalog } });
+        } else {
+          bytes = renderDataDictionaryTabular(format, ordered, request.labels, tabularOptions);
+        }
+      }
       tracker.updateDataDictionaryTask(id, { dictionaryPhase: "saving", status: "Writing" });
-      const path = await saveDataDictionaryFile(request.outputPath, bytes, { overwrite: request.overwrite, grantedPath: request.outputPath });
+      const path = await saveDataDictionaryFile(request.outputPath, bytes, { overwrite: request.overwrite, grantedPath: request.outputPath, format });
       if (!path) throw new Error("File was not saved");
       tracker.updateDataDictionaryTask(id, { status: "Done", filePath: path, dictionaryWarnings: warnings.length });
       request.onSuccess(path, warnings.length);

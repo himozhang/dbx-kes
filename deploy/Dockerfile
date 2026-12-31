@@ -6,6 +6,8 @@ WORKDIR /app
 RUN npm i -g pnpm
 # Keep the workspace package available because Vite resolves it directly from source.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+# pnpm applies the SQL parser patch while installing dependencies.
+COPY patches/ patches/
 COPY packages/mongo-shell/ packages/mongo-shell/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
@@ -16,6 +18,8 @@ COPY apps/desktop/ apps/desktop/
 COPY scripts/ scripts/
 COPY plugins/ plugins/
 COPY crates/dbx-core/assets/database-drivers.manifest.json crates/dbx-core/assets/database-drivers.manifest.json
+COPY crates/dbx-sql-core/assets/jdbc-dialect-rules.json crates/dbx-sql-core/assets/jdbc-dialect-rules.json
+COPY crates/dbx-ai-provider/assets/ai-api-key-policy.json crates/dbx-ai-provider/assets/ai-api-key-policy.json
 RUN pnpm build
 
 # Stage 2: Cross-compile Rust backend for the requested platform (native, no emulation)

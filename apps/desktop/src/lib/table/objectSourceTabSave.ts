@@ -4,20 +4,42 @@ import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { isOracleFamilyTypeSource } from "@/lib/database/databaseObjectCapabilities";
 import { executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
 import { assertSourceIdentity, beginSourceSave } from "@/lib/table/objectSourceIdentity";
-import { buildExecutableObjectSourceStatements, objectSourceSaveSuccessMessage, prepareObjectSourceSave } from "@/lib/table/objectSourceEditor";
+import { buildExecutableObjectSourceStatements, buildNewObjectSourceStatements, type NewObjectSourceStatements, objectSourceSaveSuccessMessage, prepareObjectSourceSave } from "@/lib/table/objectSourceEditor";
 import { requestOracleTypeManagement } from "@/lib/table/oracleTypeManagementRequest";
+import { OracleRoutineWriteError } from "@/lib/table/oracleRoutineWrite";
 
 interface ObjectSourceTabSaveContext {
   connection?: ConnectionConfig;
-  queryStore: Pick<ReturnType<typeof useQueryStore>, "tabs" | "getObjectSourceIdentitySnapshot" | "markTabClean" | "refreshObjectSourceTab" | "runOracleTriggerSourceAction">;
+  queryStore: Pick<ReturnType<typeof useQueryStore>, "tabs" | "getObjectSourceIdentitySnapshot" | "markTabClean" | "refreshObjectSourceTab" | "recordTabSavedSql" | "setObjectSource" | "runOracleTriggerSourceAction" | "setObjectSourceSaveStage" | "setObjectSourceCompileErrors">;
   t: (key: string, values?: Record<string, unknown>) => string;
   toast: (message: string, duration?: number) => void;
+  /** Quote character reported by the connected server, for types whose quote is not fixed by the
+   * database type alone (GaussDB M/B/MYSQL mode reports a backtick). */
+  identifierQuote?: string;
+}
+
+/**
+ * A saved draft becomes an ordinary object tab bound to what it just created: the next save
+ * replaces that object, and only that one, and a reload reads it back.
+ *
+ * The tab stays a draft when the object cannot be placed in the tab's own schema (the source
+ * qualified another one) or when its header could not be read. Binding it to a guessed name
+ * would aim the next save's DROP at an object the user never created.
+ */
+function bindSavedDraft(queryStore: ObjectSourceTabSaveContext["queryStore"], tab: QueryTab, source: NonNullable<QueryTab["objectSource"]>, target: NewObjectSourceStatements["target"], schema: string) {
+  if (!target || (target.schema ?? schema) !== schema) return;
+  queryStore.setObjectSource(tab.id, { schema, name: target.name, objectType: source.objectType });
 }
 
 /** App's source-tab Save/Save-and-close handler, including confirmation and clean timing. */
-export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStore, t, toast }: ObjectSourceTabSaveContext): Promise<boolean> {
+export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStore, t, toast, identifierQuote }: ObjectSourceTabSaveContext): Promise<boolean> {
   const source = tab.objectSource;
   if (!connection || !source) return false;
+  const { connectionId, database, sql } = tab;
+  const schema = source.schema || tab.schema || database;
+  const editorRevision = tab.objectSourceEditorRevision ?? 0;
+  const targetIsCurrent = () => queryStore.tabs.includes(tab) && tab.objectSource === source && tab.connectionId === connectionId && tab.database === database && (source.schema || tab.schema || database) === schema;
+  const editorIsCurrent = () => targetIsCurrent() && tab.sql === sql && (tab.objectSourceEditorRevision ?? 0) === editorRevision;
   let save: Awaited<ReturnType<typeof prepareObjectSourceSave>> | undefined;
   let refreshAfterSave = false;
 
@@ -26,8 +48,7 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     if (isOracleFamilyTypeSource(databaseType, source.objectType)) {
       if (!tab.typeSourceEditing && (!tab.typeManagementDraft || tab.typeManagementDraft.state === "complete")) return false;
       if (!tab.typeManagementDraft || tab.typeManagementDraft.state === "complete") assertSourceIdentity(queryStore.getObjectSourceIdentitySnapshot(tab)!);
-      const { connectionId, database, sql } = tab;
-      const owner = source.schema || tab.schema || database;
+      const owner = schema;
       const result = await requestOracleTypeManagement({
         target: { connectionId, database, owner, name: source.name, databaseType: databaseType as "oracle" | "oceanbase-oracle" | "dameng" },
         operation: source.objectType === "TYPE_BODY" ? "save-body" : "save-spec",
@@ -41,22 +62,34 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     }
     const identity = queryStore.getObjectSourceIdentitySnapshot(tab)!;
     assertSourceIdentity(identity);
-    const { connectionId, database } = tab;
-    const schema = source.schema || tab.schema || database;
-    const sql = tab.sql;
     if (source.objectType === "TRIGGER" && ["oracle", "oceanbase-oracle", "dameng"].includes(databaseType)) return await queryStore.runOracleTriggerSourceAction(tab.id);
+    // Each of these is a backend round trip; together they can run for seconds, so the
+    // tab advertises the current phase instead of leaving the editor looking idle.
+    queryStore.setObjectSourceSaveStage(tab.id, "validating");
+    // A new attempt supersedes whatever the previous one reported.
+    queryStore.setObjectSourceCompileErrors(tab.id, undefined);
+    const statementInput = { databaseType, objectType: source.objectType, schema, name: source.name, source: sql, identifierQuote };
+    // A draft has no object in the database yet: it only creates. The backend reports which
+    // object that will be, so the tab can bind itself to it once the DDL is committed.
+    const draft = source.draft ? await buildNewObjectSourceStatements(statementInput) : undefined;
     // 包 DDL 页的左侧列表可以增删成员：包头声明和包体实现要一起写回，
     // 顺序上先创建/更新包头，再更新包体。
     const headerStatements = source.objectType === "PACKAGE" && tab.packageHeaderSource?.trim() ? await buildExecutableObjectSourceStatements({ databaseType, objectType: "PACKAGE", schema, name: source.name, source: tab.packageHeaderSource }) : [];
-    const statements = [...headerStatements, ...(await buildExecutableObjectSourceStatements({ databaseType, objectType: source.objectType, schema, name: source.name, source: sql }))];
+    const statements = [...headerStatements, ...(draft ? draft.statements : await buildExecutableObjectSourceStatements(statementInput))];
+    queryStore.setObjectSourceSaveStage(tab.id, "preparing");
     save = await prepareObjectSourceSave(connectionId, database, databaseType, statements, schema, { objectType: source.objectType, name: source.name });
     const preparedSave = save;
-    const targetIsCurrent = () => queryStore.tabs.includes(tab) && tab.objectSource === source && tab.connectionId === connectionId && tab.database === database && (source.schema || tab.schema || database) === schema;
     const execute = async () => {
-      if (!targetIsCurrent()) return;
+      if (!editorIsCurrent()) return;
       const release = beginSourceSave(identity);
+      // The production guard may hold the draft at a confirmation dialog, so the
+      // executing phase starts here rather than before it.
+      queryStore.setObjectSourceSaveStage(tab.id, "executing");
       try {
-        return { operation: await preparedSave() };
+        const operation = await preparedSave();
+        // The DDL is committed by now; what remains is reading the object back.
+        queryStore.setObjectSourceSaveStage(tab.id, "verifying");
+        return { operation };
       } finally {
         release();
       }
@@ -66,6 +99,9 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     if (executableSql.trim()) result = await executeWithProductionSqlGuard({ connection, database, sql: executableSql, source: t("production.sourceObjectSource"), execute });
     else result = await execute();
     if (!result || !targetIsCurrent()) return false;
+    // Binding a newly created routine changes the source identity we just checked.
+    const savedCurrentRevision = editorIsCurrent();
+    if (draft) bindSavedDraft(queryStore, tab, source, draft.target, schema);
     if (tab.sql === sql) {
       queryStore.markTabClean(tab);
       // 保存成功后重新拉取对象源码（函数/存储过程/包的 header+body），
@@ -73,12 +109,27 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
       refreshAfterSave = true;
     }
     toast(objectSourceSaveSuccessMessage(t("objects.sourceSaved"), result.operation), result.operation?.readback?.compilerMessages.length ? 6000 : 2000);
-    return true;
+    queryStore.recordTabSavedSql(tab, sql);
+    return savedCurrentRevision;
   } catch (error: unknown) {
+    // Oracle accepts the DDL and then reports compilation errors with line/column
+    // numbers. They used to survive only as one line of toast text; keeping them on
+    // the tab lets the editor list them, jump to the offending line and hand them to AI.
+    if (error instanceof OracleRoutineWriteError && error.matchesDraft && error.operation?.lifecycle === "terminal" && error.operation.acknowledged && editorIsCurrent()) {
+      const readback = error.operation.readback;
+      // INVALID can also describe a different definition saved concurrently.
+      const reported = [readback, readback?.packageCompanion].find((item) => item?.state === "invalid" && item.definitionMatches === true && item.identity.owner === schema && item.identity.name === source.name && item.identity.kind === source.objectType);
+      if (reported?.compilerMessages.length) {
+        const messages = reported.compilerMessages;
+        queryStore.setObjectSourceCompileErrors(tab.id, { name: source.name, objectType: source.objectType, editorRevision, messages });
+        if (reported === readback && !readback.packageCompanion?.compilerMessages.length && messages.some((message) => message.attribute === "ERROR")) return false;
+      }
+    }
     const message = error && typeof error === "object" && "message" in error ? error.message : undefined;
     toast(t("objects.sourceSaveFailed", { message: message || String(error) }), 5000);
     return false;
   } finally {
+    queryStore.setObjectSourceSaveStage(tab.id, undefined);
     await save?.dispose?.();
     if (refreshAfterSave) queryStore.refreshObjectSourceTab(tab.id);
   }

@@ -1,9 +1,25 @@
-import type { ColumnInfo, DatabaseType, IndexInfo } from "@/types/database";
+import type { ColumnInfo, ConnectionConfig, DatabaseType, IndexInfo } from "@/types/database";
 import { getDatabaseCapability } from "@/lib/database/databaseCapabilities";
 
 export const DBX_ROWID_COLUMN = "__DBX_ROWID";
 export const DBX_NEO4J_ELEMENT_ID_COLUMN = "__DBX_ELEMENT_ID";
 export const DBX_TDENGINE_TBNAME_COLUMN = "tbname";
+
+/**
+ * PostgreSQL-family engines whose storage rejects the tableoid/ctid/xmin
+ * tuple locator on at least some tables: Greenplum and Apache Cloudberry AO
+ * tables (`ERROR: virtual tuple table slot does not have system attributes`,
+ * `Invalid attnum: -3`, #14745) and Hologres (#12647, rejects `tableoid`
+ * outright). Detected from the connection's `SELECT version()` product
+ * string; before that probe lands the connection degrades on first
+ * rejection and is remembered per session.
+ */
+export function postgresTupleLocatorUnsupportedEngine(connection: (Pick<ConnectionConfig, "db_type" | "database_info"> & Partial<Pick<ConnectionConfig, "driver_profile" | "driver_label">>) | undefined): boolean {
+  if (!connection) return false;
+  if (connection.db_type !== "postgres" && connection.db_type !== "jdbc" && connection.db_type !== "plugin") return false;
+  const fingerprint = `${connection.driver_profile ?? ""} ${connection.driver_label ?? ""} ${connection.database_info?.productName ?? ""} ${connection.database_info?.productVersion ?? ""} ${connection.database_info?.serverComment ?? ""}`.toLowerCase();
+  return fingerprint.includes("greenplum") || fingerprint.includes("cloudberry") || fingerprint.includes("hologres");
+}
 
 export function isViewTableType(tableType?: string): boolean {
   return tableType?.toUpperCase().includes("VIEW") === true;
@@ -86,6 +102,15 @@ export function physicalTablePrimaryKeys(columns: readonly Pick<ColumnInfo, "nam
 }
 
 export function editableRowIdentifierColumns(databaseType: DatabaseType | undefined, columns: ColumnInfo[], indexes?: IndexInfo[], tableType?: string): string[] {
+  if (databaseType === "starrocks" && !isViewTableType(tableType)) {
+    // SHOW CREATE TABLE supplies the complete key when column metadata is incomplete.
+    const primary = indexes?.find((index) => index.is_primary && index.index_type?.toUpperCase() === "PRIMARY KEY");
+    if (primary?.columns.length) {
+      const byName = new Map(columns.map((column) => [column.name.toLowerCase(), column.name]));
+      const resolved = primary.columns.map((name) => byName.get(name.toLowerCase()));
+      return resolved.every((name) => name !== undefined) ? resolved : [];
+    }
+  }
   const primaryKeys = editablePrimaryKeys(databaseType, columns, tableType);
   const oracleRowIdFallback = getDatabaseCapability(databaseType).syntheticKey === "oracle-rowid" && primaryKeys.length === 1 && primaryKeys[0]?.toUpperCase() === DBX_ROWID_COLUMN;
   if (primaryKeys.length > 0 && !oracleRowIdFallback) return primaryKeys;
@@ -185,12 +210,19 @@ export function usesSyntheticRowIdKey(databaseType: DatabaseType | undefined, pr
   return syntheticKey === "neo4j-element-id" && primaryKeys[0] === DBX_NEO4J_ELEMENT_ID_COLUMN;
 }
 
+/** Keep the usual locator retry for access methods whose capabilities are unknown. */
+export function postgresAccessMethodSupportsTupleLocator(accessMethod?: string | null): boolean {
+  const normalized = accessMethod?.trim().toLowerCase();
+  return normalized !== "polar_duckdb" && normalized !== "ao_column";
+}
+
 /** Requests a hidden physical locator only when the backend knows the object type supports it. */
-export function shouldIncludeSyntheticRowId(databaseType: DatabaseType | undefined, primaryKeys: string[], tableType?: string): boolean {
+export function shouldIncludeSyntheticRowId(databaseType: DatabaseType | undefined, primaryKeys: string[], tableType?: string, accessMethod?: string): boolean {
   if (isViewTableType(tableType)) return false;
   const syntheticKey = getDatabaseCapability(databaseType).syntheticKey;
   if (syntheticKey === "oracle-rowid" && !isKnownOracleBaseTableType(tableType)) return false;
   if (syntheticKey === "postgres-ctid" && !isKnownPostgresBaseTableType(tableType)) return false;
+  if (syntheticKey === "postgres-ctid" && !postgresAccessMethodSupportsTupleLocator(accessMethod)) return false;
   if (usesSyntheticRowIdKey(databaseType, primaryKeys, tableType)) return true;
   return (databaseType === "xugu" || syntheticKey === "postgres-ctid") && primaryKeys.length === 0;
 }
@@ -256,6 +288,26 @@ export function isSalesforceExistingRowReadonlyColumn(databaseType: DatabaseType
   if (databaseType !== "salesforce") return false;
   if (primaryKeys.some((key) => key.toLowerCase() === column.toLowerCase())) return true;
   return parseSalesforceColumnExtra(findColumnInfoByName(columns, column)?.extra)?.updateable === false;
+}
+
+/**
+ * Whether a column is a database-computed / generated column whose values are
+ * derived by the engine and cannot be written directly in INSERT/UPDATE.
+ * Identity columns (`GENERATED ... AS IDENTITY`) are writable on insert/override
+ * and therefore excluded here.
+ */
+export function isComputedOrGeneratedColumnInfo(column: Pick<ColumnInfo, "extra"> | undefined): boolean {
+  const extra = (column?.extra ?? "").trim().toLowerCase();
+  if (!extra) return false;
+  if (extra === "computed" || extra.startsWith("computed ")) return true;
+  if (/^as\s*\(/.test(extra)) return true;
+  if (/\b(?:virtual|stored|persistent)\s+generated\b/.test(extra)) return true;
+  if (extra.includes("generated always as") && !extra.includes("identity")) return true;
+  return false;
+}
+
+export function isComputedOrGeneratedReadonlyColumn(column: string, columns: ColumnInfo[] = []): boolean {
+  return isComputedOrGeneratedColumnInfo(findColumnInfoByName(columns, column));
 }
 
 /** New Salesforce rows: fields describe reports as `createable: false` (Id, CreatedDate, …) cannot be set on insert. */

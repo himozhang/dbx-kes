@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { AlertTriangle, Check, CheckSquare, ChevronDown, ChevronRight, Download, FolderOpen, Layers, Loader2, MinusSquare, Pencil, Play, RefreshCw, Search, Settings2, Square, Trash2, X } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,8 @@ import { useToast } from "@/composables/useToast";
 import { useMultiDbExecution, type MultiDbExecutionAdapter, type MultiDbExecutionMode } from "@/composables/useMultiDbExecution";
 import { formatDataTransferDuration, useExportTracker } from "@/composables/useExportTracker";
 import { useMultiDbTargetSelection, type MultiDbTargetCatalogOption, type SqlExecutionTargetValidationReason } from "@/composables/useMultiDbTargetSelection";
+import { useConnectionStore } from "@/stores/connectionStore";
+import { planConnectionScript, type SqlConnectionScript } from "@/lib/sql/sqlConnectionDirectives";
 import { useSqlExecutionTargetGroupStore } from "@/stores/sqlExecutionTargetGroupStore";
 import { useSqlExecutionDangerStore } from "@/stores/sqlExecutionDangerStore";
 import { dedupeMultiDbExecutionTargets, multiDbExecutionTargetKey, type MultiDbExecutionTarget, type MultiDbExecutionItemStatus, type SqlExecutionTargetGroup, type SqlExecutionTargetValidation } from "@/types/sqlExecution";
@@ -35,7 +37,9 @@ const props = defineProps<{
   cancelTarget?: MultiDbExecutionAdapter["cancelTarget"];
   cancelPending?: MultiDbExecutionAdapter["cancelPending"];
   sourceOffset?: number;
+  syntaxDialect?: "mysql" | "postgres" | "sqlserver" | "oracle" | "clickhouse" | "soql";
   initialManualTransaction?: boolean;
+  scriptSourceValid?: () => boolean;
 }>();
 
 const { t } = useI18n();
@@ -43,8 +47,42 @@ const { toast } = useToast();
 const { addMultiDbExecutionTask, updateMultiDbExecutionTask, registerTaskCancelHandler, unregisterTaskCancelHandler } = useExportTracker();
 const targetGroupStore = useSqlExecutionTargetGroupStore();
 const sqlExecutionDangerStore = useSqlExecutionDangerStore();
-const targetSelection = useMultiDbTargetSelection(computed(() => props.databaseType));
+// A minimized batch can outlive the launch props. Keep its SQL and origin
+// fixed, but resolve connection identities against the live store on every step.
+function captureLaunch() {
+  const { sql, syntaxDialect, databaseType, initialTargets, scriptSourceValid } = props;
+  return Object.freeze({ sql, syntaxDialect, databaseType, scriptSourceValid, initialTargets: initialTargets.map((target) => ({ ...target })) });
+}
+const runningLaunch = ref<ReturnType<typeof captureLaunch>>();
+const validationSource = computed(() => runningLaunch.value ?? props);
+const targetSelection = useMultiDbTargetSelection(computed(() => validationSource.value.databaseType));
 const compatibleConnections = targetSelection.compatibleConnections;
+const connections = useConnectionStore();
+const script = ref<SqlConnectionScript>();
+const continueScript = ref(false);
+
+function resolveScript() {
+  const { sql, syntaxDialect, databaseType, initialTargets } = validationSource.value;
+  return planConnectionScript(sql, syntaxDialect, connections.connections, databaseType, initialTargets[0], connections.databaseCompatibilityMode);
+}
+
+// Never silently rebind a preview when a connection is renamed, deleted or
+// duplicated, or when the configured default database changes.
+const scriptStillValid = computed(() => {
+  const original = script.value;
+  if (!original) return true;
+  if (original.error || validationSource.value.scriptSourceValid?.() === false) return false;
+  const latest = resolveScript();
+  return (
+    !!latest &&
+    !latest.error &&
+    latest.steps.length === original.steps.length &&
+    latest.steps.every((step, i) => {
+      const before = original.steps[i]!;
+      return step.identity === before.identity && step.name === before.name && step.sql === before.sql && targetKey(step.target) === targetKey(before.target);
+    })
+  );
+});
 
 const selectedTargets = ref<MultiDbExecutionTarget[]>([]);
 const validationResults = ref<SqlExecutionTargetValidation[]>([]);
@@ -74,9 +112,9 @@ const executionMode = ref<MultiDbExecutionMode>("serial");
 const manualTransaction = ref(false);
 const discardTransactionsOpen = ref(false);
 const closingTransactions = ref(false);
-const supportsManualTransaction = computed(() => isTauriRuntime() && supportsTransaction(props.databaseType));
+const supportsManualTransaction = computed(() => isTauriRuntime() && selectedTargets.value.length > 0 && selectedTargets.value.every((target) => supportsTransaction(props.databaseType, targetSelection.connection(target.connectionId)?.db_type)));
+const manualTransactionBlocked = computed(() => manualTransaction.value && selectedTargets.value.length > 0 && !supportsManualTransaction.value);
 const currentTime = ref(Date.now());
-let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 let validationRun = 0;
 let trackedBatchId: string | undefined;
 let initializedLaunchId = -1;
@@ -84,7 +122,8 @@ let initializedLaunchId = -1;
 const execution = useMultiDbExecution(
   {
     validateTarget: async (target) => {
-      const result = await targetSelection.validateTarget(target);
+      const result = await targetSelection.validateTarget(target, !!script.value);
+      if (!scriptStillValid.value) return { valid: false, errorMessage: t("multiDbExecute.scriptConnection") };
       return {
         valid: result.state === "valid",
         ...(result.state !== "valid" ? { errorMessage: validationReasonLabel(result.reason) } : {}),
@@ -102,6 +141,15 @@ const compatibleGroups = computed(() => (props.databaseType ? targetGroupStore.g
 const allGroups = computed(() => targetGroupStore.getGroupsByDatabaseType());
 const isExecuting = computed(() => execution.isRunning.value);
 const batch = computed(() => execution.batch.value);
+
+// A second launch must not replace the script or source of a minimized batch.
+function reopenIfRunning(): boolean {
+  if (!isExecuting.value && !execution.hasTransactions.value) return false;
+  open.value = true;
+  return true;
+}
+defineExpose({ reopenIfRunning });
+
 const selectedTargetKeys = computed(() => new Set(selectedTargets.value.map(multiDbExecutionTargetKey)));
 const validationByKey = computed(() => new Map(validationResults.value.map((entry) => [multiDbExecutionTargetKey(entry.target), entry])));
 const invalidTargetCount = computed(() => validationResults.value.filter((entry) => entry.state === "invalid").length);
@@ -113,7 +161,7 @@ const hasUnsavedChanges = computed(() => {
   }
   return manualSelectionTouched.value;
 });
-const canExecute = computed(() => !isExecuting.value && !execution.hasTransactions.value && !!props.sql.trim() && allTargetsValid.value && invalidTargetCount.value === 0 && needsRecheckCount.value === 0);
+const canExecute = computed(() => scriptStillValid.value && !isExecuting.value && !execution.hasTransactions.value && !manualTransactionBlocked.value && !!props.sql.trim() && allTargetsValid.value && invalidTargetCount.value === 0 && needsRecheckCount.value === 0);
 const canSaveGroup = computed(() => !isExecuting.value && !!props.databaseType && selectedTargets.value.length > 0 && allTargetsValid.value);
 const progressCompleted = computed(() => (batch.value?.items ?? []).filter((item) => !["pending", "running"].includes(item.status)).length);
 const progressCounts = computed(() => {
@@ -132,7 +180,7 @@ const progressCounts = computed(() => {
  */
 const awaitingConfirmation = computed(() => {
   const pending = sqlExecutionDangerStore.pending;
-  return pending !== undefined && pending.scopeId !== undefined && pending.scopeId === batch.value?.id;
+  return pending !== undefined && pending.scopeId !== undefined && (pending.scopeId === batch.value?.id || !!batch.value?.items.some((item) => item.section && item.id === pending.scopeId));
 });
 const confirmationWaitMs = ref(0);
 /** Value shown while a prompt is on screen, so the clock visibly stands still. */
@@ -191,7 +239,7 @@ const mergeItems = computed(() =>
 /** Targets whose result is worth merging, settled or still inside a transaction. */
 const mergedResultCount = computed(() => (batch.value?.items ?? []).filter((item) => item.status === "success" || item.status === "pending_commit").length);
 /** Merging needs more than one source; the view also reports failed targets. */
-const canShowMergedResults = computed(() => !isExecuting.value && (batch.value?.items.length ?? 0) >= 2);
+const canShowMergedResults = computed(() => !script.value && !isExecuting.value && (batch.value?.items.length ?? 0) >= 2);
 const batchSettled = computed(() => batch.value !== undefined && batch.value.status !== "running" && batch.value.status !== "cancelling");
 /** The batch opened a transaction per target, so writes stay reviewable. */
 const mergeBatchIsTransactional = computed(() => batch.value?.context.manualTransaction === true || (batch.value?.items ?? []).some((item) => item.transaction !== undefined || item.status === "pending_commit" || item.status === "rolled_back"));
@@ -247,11 +295,12 @@ function revealMergedViewWhenSettled(): void {
  * list. Announce it with an action that jumps straight into the merged view.
  */
 function announceMergedViewInBackground(current: NonNullable<typeof batch.value>): void {
-  if (open.value || current.cancelRequested) return;
+  if (script.value || open.value || current.cancelRequested) return;
   if (current.status !== "completed" || mergedResultCount.value < 2) return;
   toast(t("multiDbExecute.backgroundBatchDone", { count: mergedResultCount.value }), 8000, {
     label: t("multiDbExecute.mergeResults"),
     onClick: () => {
+      if (trackedBatchId !== current.id || !canShowMergedResults.value) return;
       open.value = true;
       revealMergedView();
     },
@@ -289,16 +338,30 @@ function toggleExecutionMode(): void {
   executionMode.value = executionMode.value === "serial" ? "parallel" : "serial";
 }
 
+// Keep the reopen action across minimization, but detach it when the batch
+// is replaced or the dialog owner is unmounted.
+watch(
+  batch,
+  (current, _, onCleanup) => {
+    if (!current) return;
+    const id = current.id;
+    trackedBatchId = id;
+    const task = addMultiDbExecutionTask(id, t("multiDbExecute.title"), current.sourceTabId, () => {
+      if (trackedBatchId === id) open.value = true;
+    });
+    onCleanup(() => {
+      trackedBatchId = undefined;
+      task.onOpen = undefined;
+      unregisterTaskCancelHandler(id);
+    });
+  },
+  { flush: "sync" },
+);
+
 watch(
   batch,
   (current) => {
     if (!current) return;
-    if (trackedBatchId !== current.id) {
-      trackedBatchId = current.id;
-      addMultiDbExecutionTask(current.id, t("multiDbExecute.title"), current.sourceTabId, () => {
-        open.value = true;
-      });
-    }
     syncBackgroundTask(current);
     if (current.status === "running") {
       registerTaskCancelHandler(current.id, () => execution.cancel());
@@ -310,15 +373,20 @@ watch(
   { deep: true, flush: "sync" },
 );
 
-onMounted(() => {
-  elapsedTimer = setInterval(() => {
+watch(
+  () => open.value && isExecuting.value && !awaitingConfirmation.value,
+  (ticking, _, onCleanup) => {
+    if (!ticking) return;
     currentTime.value = Date.now();
-  }, 1000);
-});
+    const timer = setInterval(() => {
+      currentTime.value = Date.now();
+    }, 1000);
+    onCleanup(() => clearInterval(timer));
+  },
+  { immediate: true },
+);
 
 onBeforeUnmount(() => {
-  if (elapsedTimer) clearInterval(elapsedTimer);
-  if (trackedBatchId) unregisterTaskCancelHandler(trackedBatchId);
   void execution.dispose().then((cleaned) => {
     if (!cleaned) toast(t("multiDbExecute.cleanupFailed"), 5000);
   });
@@ -431,7 +499,7 @@ async function validateSelectedTargets(): Promise<boolean> {
   }
   validating.value = true;
   try {
-    const results = await targetSelection.validateTargets(selectedTargets.value);
+    const results = await targetSelection.validateTargets(selectedTargets.value, !!script.value);
     if (run !== validationRun) return false;
     validationResults.value = results;
     return validationResults.value.every((entry) => entry.state === "valid");
@@ -465,9 +533,9 @@ function databaseTargets(connectionId: string, catalog: string | undefined, data
   const connection = targetSelection.connection(connectionId);
   if (!connection) return [];
   const base = databaseTarget(connectionId, catalog, database);
-  if (!targetSupportsSchema(connection)) return [base];
-  const schemas = targetSelection.schemaNamesForTarget(base);
-  return schemas.length > 0 ? schemas.map((schema) => databaseTarget(connectionId, catalog, database, schema)) : [base];
+  const schemas = targetSupportsSchema(connection) ? targetSelection.schemaNamesForTarget(base) : [];
+  if (schemas.length > 0) return schemas.filter((schema) => schemaVisible(connection, catalog, database, schema)).map((schema) => databaseTarget(connectionId, catalog, database, schema));
+  return queryMatches(connection, catalog, database) ? [base] : [];
 }
 
 function catalogTargets(connectionId: string, catalog: MultiDbTargetCatalogOption): MultiDbExecutionTarget[] {
@@ -476,44 +544,40 @@ function catalogTargets(connectionId: string, catalog: MultiDbTargetCatalogOptio
 }
 
 function connectionTargets(connection: ConnectionConfig): MultiDbExecutionTarget[] {
-  if (targetUsesConnectionOnlyScope(connection)) return [{ connectionId: connection.id, database: "" }];
+  if (targetUsesConnectionOnlyScope(connection)) return queryMatches(connection) ? [{ connectionId: connection.id, database: "" }] : [];
   if (targetSupportsCatalog(connection)) {
     return targetSelection.catalogsForConnection(connection.id).flatMap((catalog) => catalogTargets(connection.id, catalog));
   }
   const databases = targetSelection.databaseNamesForConnection(connection.id);
-  if (databases.length === 0 && targetAllowsEmptyDatabase(connection)) return [{ connectionId: connection.id, database: "" }];
+  if (databases.length === 0 && targetAllowsEmptyDatabase(connection)) return queryMatches(connection) ? [{ connectionId: connection.id, database: "" }] : [];
   return databases.flatMap((database) => databaseTargets(connection.id, undefined, database));
 }
 
-function queryMatches(...values: Array<string | undefined>): boolean {
+function queryMatches(connection: ConnectionConfig, ...values: Array<string | undefined>): boolean {
   if (!searchQuery.value) return true;
-  return values.some((value) => value?.toLocaleLowerCase().includes(searchQuery.value));
+  return [connectionLabel(connection), connection.id, ...values].some((value) => value?.toLocaleLowerCase().includes(searchQuery.value));
 }
 
 function schemaVisible(connection: ConnectionConfig, catalog: string | undefined, database: string, schema: string): boolean {
-  return queryMatches(connectionLabel(connection), catalog, database, schema);
+  return queryMatches(connection, catalog, database, schema);
 }
 
 function databaseVisible(connection: ConnectionConfig, catalog: string | undefined, database: string): boolean {
-  if (queryMatches(connectionLabel(connection), catalog, database)) return true;
+  if (queryMatches(connection, catalog, database)) return true;
   if (!targetSupportsSchema(connection)) return false;
   const base = databaseTarget(connection.id, catalog, database);
   return targetSelection.schemaNamesForTarget(base).some((schema) => schemaVisible(connection, catalog, database, schema));
 }
 
 function catalogVisible(connection: ConnectionConfig, catalog: MultiDbTargetCatalogOption): boolean {
-  if (queryMatches(connectionLabel(connection), catalog.name)) return true;
+  if (queryMatches(connection, catalog.name)) return true;
   return targetSelection.databaseNamesForConnection(connection.id, catalog.targetCatalog).some((database) => databaseVisible(connection, catalog.targetCatalog, database));
 }
 
 function connectionVisible(connection: ConnectionConfig): boolean {
-  // Connections are the lazy-loading root of the selector. Do not hide an
-  // unexpanded compatible connection merely because its database metadata has
-  // not been requested yet; users must be able to expand it first.
-  if (!searchQuery.value) return true;
-  if (!expandedConnections.value.has(connection.id)) return queryMatches(connectionLabel(connection), connection.id);
-  if (queryMatches(connectionLabel(connection), connection.id)) return true;
-  if (targetUsesConnectionOnlyScope(connection)) return false;
+  if (queryMatches(connection)) return true;
+  // Search descendants only after the connection is expanded.
+  if (!expandedConnections.value.has(connection.id) || targetUsesConnectionOnlyScope(connection)) return false;
   if (targetSupportsCatalog(connection)) return targetSelection.catalogsForConnection(connection.id).some((catalog) => catalogVisible(connection, catalog));
   return targetSelection.databaseNamesForConnection(connection.id).some((database) => databaseVisible(connection, undefined, database));
 }
@@ -804,20 +868,23 @@ function groupNameForId(id: string): string {
 function openForNewBatch(): void {
   if (isExecuting.value || execution.hasTransactions.value) return;
   execution.reset();
+  runningLaunch.value = undefined;
   executionStarted.value = false;
   executionMode.value = "serial";
-  manualTransaction.value = props.initialManualTransaction === true && supportsManualTransaction.value;
-  trackedBatchId = undefined;
   mergeViewOpen.value = false;
   manageGroups.value = false;
   selectedGroupId.value = undefined;
   searchText.value = "";
   expandedCatalogs.value = new Set();
   expandedDatabases.value = new Set();
-  const initial = dedupeMultiDbExecutionTargets(props.initialTargets);
+  const plan = resolveScript();
+  script.value = plan && Object.freeze(plan);
+  continueScript.value = false;
+  const initial = dedupeMultiDbExecutionTargets(script.value ? script.value.steps.map((step) => step.target) : props.initialTargets);
   setTargets(initial);
+  manualTransaction.value = props.initialManualTransaction === true && (!!script.value || supportsManualTransaction.value);
   expandedConnections.value = new Set(initial.map((target) => target.connectionId));
-  for (const connectionId of expandedConnections.value) void targetSelection.loadConnection(connectionId).catch(() => {});
+  if (!script.value) for (const connectionId of expandedConnections.value) void targetSelection.loadConnection(connectionId).catch(() => {});
   void validateSelectedTargets();
 }
 
@@ -826,11 +893,13 @@ async function startExecution(): Promise<void> {
   // permission changes, or a database/schema refresh). Always perform the
   // execution-time validation required by the target-group contract instead
   // of relying solely on the last background validation result.
+  const launch = props.launchId;
   const valid = await validateSelectedTargets();
-  if (!valid || !canExecute.value) return;
+  if (!valid || !canExecute.value || !open.value || launch !== props.launchId) return;
   if (selectedGroupId.value) targetGroupStore.markGroupUsed(selectedGroupId.value);
+  runningLaunch.value = captureLaunch();
   executionStarted.value = true;
-  void execution.start(props.sql, selectedTargets.value, { sourceOffset: props.sourceOffset, manualTransaction: manualTransaction.value && supportsManualTransaction.value }, executionMode.value);
+  void execution.start(props.sql, selectedTargets.value, { sourceOffset: props.sourceOffset, syntaxDialect: props.syntaxDialect, manualTransaction: manualTransaction.value }, executionMode.value, script.value ? { steps: script.value.steps, stopOnError: !continueScript.value } : undefined);
 }
 
 function removeSelected(target: MultiDbExecutionTarget): void {
@@ -881,7 +950,7 @@ watch(
 );
 
 watch(
-  () => props.databaseType,
+  () => validationSource.value.databaseType,
   (value) => {
     if (!value || !open.value) return;
     void validateSelectedTargets();
@@ -928,15 +997,19 @@ watch(
         />
         <div v-else class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           <div class="space-y-2">
-            <div v-for="item in batch.items" :key="item.id" class="flex min-w-0 items-start gap-3 rounded-md border px-3 py-2">
+            <div v-for="(item, index) in batch.items" :key="item.id" :data-executed-section="item.section ? index + 1 : undefined" class="flex min-w-0 items-start gap-3 rounded-md border px-3 py-2">
               <Loader2 v-if="item.status === 'running'" class="mt-0.5 h-4 w-4 shrink-0 animate-spin text-primary" />
               <Check v-else-if="item.status === 'success'" class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
               <AlertTriangle v-else-if="item.status === 'failed'" class="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
               <X v-else-if="item.status === 'skipped' || item.status === 'cancelled'" class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
               <div v-else class="mt-0.5 h-4 w-4 shrink-0 rounded-full border border-muted-foreground/40" />
               <div class="min-w-0 flex-1">
-                <div class="truncate text-sm" :class="statusClass(item.status)">{{ targetLabel(item.target) }}</div>
+                <div class="truncate text-sm" :class="statusClass(item.status)">
+                  <template v-if="item.section">{{ index + 1 }}. </template>{{ targetLabel(item.target) }}
+                </div>
+                <pre v-if="item.section && item.transaction" class="my-1 max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-xs">{{ item.section.sql }}</pre>
                 <div class="text-xs text-muted-foreground">{{ isAwaitingTarget(item) ? t("multiDbExecute.awaitingConfirmation") : statusLabel(item.status) }}</div>
+                <div v-if="item.section && item.affectedRows !== undefined" class="text-xs tabular-nums">{{ t("multiDbExecute.affectedRowsColumn") }} {{ item.affectedRows }}</div>
                 <div v-if="item.durationMs !== undefined" class="text-xs tabular-nums text-muted-foreground">{{ t("multiDbExecute.elapsed", { duration: formatDataTransferDuration(item.durationMs) }) }}</div>
                 <div v-if="item.errorMessage" class="mt-1 whitespace-pre-wrap break-words text-xs text-destructive">{{ item.errorMessage }}</div>
               </div>
@@ -972,6 +1045,25 @@ watch(
             </Button>
             <Button v-if="!isExecuting" @click="requestClose">{{ t("common.close") }}</Button>
           </template>
+        </DialogFooter>
+      </div>
+
+      <div v-else-if="script" class="flex min-h-0 flex-1 flex-col" data-connection-script>
+        <div class="min-h-0 flex-1 space-y-3 overflow-auto px-5 py-4">
+          <p class="text-sm">{{ t("multiDbExecute.scriptReview") }}</p>
+          <p v-if="script.error || !scriptStillValid" role="alert" class="text-destructive">{{ t(script.error || "multiDbExecute.scriptConnection") }}</p>
+          <div v-for="(step, index) in script.steps" :key="index" class="rounded-md border p-3">
+            <div class="break-words text-sm font-medium">{{ index + 1 }}. {{ targetLabel(step.target) }}</div>
+            <div v-if="validationFor(step.target)?.state === 'invalid'" role="alert" class="text-xs text-destructive">{{ validationReasonLabel(validationFor(step.target)?.reason) }}</div>
+            <pre class="mt-1 whitespace-pre-wrap break-words font-mono text-xs">{{ step.sql }}</pre>
+          </div>
+        </div>
+        <DialogFooter class="mx-0 mb-0 shrink-0 flex-wrap items-center border-t px-5 py-3">
+          <p v-if="manualTransactionBlocked" class="w-full text-xs text-destructive">{{ t("multiDbExecute.manualUnsupported") }}</p>
+          <p v-else-if="manualTransaction" class="w-full text-xs">{{ t("multiDbExecute.manualWarning") }}</p>
+          <label class="mr-auto flex items-center gap-2 text-sm"><input v-model="continueScript" type="checkbox" />{{ t("multiDbExecute.scriptContinue") }}</label>
+          <Button variant="outline" @click="requestClose">{{ t("common.cancel") }}</Button>
+          <Button :disabled="!canExecute || validating" data-execute-script @click="startExecution">{{ t("multiDbExecute.execute") }}</Button>
         </DialogFooter>
       </div>
 
@@ -1049,7 +1141,7 @@ watch(
             <Button variant="outline" size="sm" :disabled="!selectedTargets.length || isExecuting" @click="resetSelection">{{ t("multiDbExecute.clearTargets") }}</Button>
           </div>
 
-          <div class="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1.15fr)_minmax(300px,0.85fr)]">
+          <div class="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1.15fr)_minmax(300px,0.85fr)] lg:grid-rows-[minmax(0,1fr)]">
             <div class="min-h-0 overflow-y-auto rounded-md border bg-muted/10 p-2">
               <div v-if="compatibleConnections.length === 0" class="flex h-full min-h-40 items-center justify-center text-center text-sm text-muted-foreground">{{ t("multiDbExecute.noTargets") }}</div>
               <div v-else class="space-y-1">
@@ -1175,12 +1267,12 @@ watch(
               </div>
             </div>
 
-            <div class="min-h-0 overflow-hidden rounded-md border bg-background">
-              <div class="flex items-center justify-between border-b px-3 py-2">
+            <div class="flex min-h-0 flex-col overflow-hidden rounded-md border bg-background">
+              <div class="flex shrink-0 items-center justify-between border-b px-3 py-2">
                 <div class="text-xs font-medium">{{ t("multiDbExecute.selectedTargets") }}</div>
                 <Badge variant="secondary">{{ selectedTargets.length }}</Badge>
               </div>
-              <ScrollArea class="h-full max-h-[calc(88vh-300px)]">
+              <ScrollArea class="min-h-0 flex-1">
                 <div v-if="selectedTargets.length === 0" class="p-5 text-center text-sm text-muted-foreground">{{ t("multiDbExecute.noTargets") }}</div>
                 <div v-else class="space-y-1 p-2">
                   <div v-for="target in selectedTargets" :key="targetKey(target)" class="flex min-w-0 items-start gap-2 rounded-md border px-2 py-1.5">
@@ -1201,11 +1293,12 @@ watch(
         </div>
 
         <div class="flex shrink-0 flex-wrap items-center gap-2 border-t bg-muted/15 px-5 py-2 text-xs text-muted-foreground">
-          <label v-if="supportsManualTransaction" class="flex items-center gap-2">
+          <label v-if="supportsManualTransaction || manualTransaction" class="flex items-center gap-2">
             <input v-model="manualTransaction" type="checkbox" :disabled="isExecuting" />
             {{ t("multiDbExecute.manualTransaction") }}
           </label>
-          <p v-if="manualTransaction" class="w-full">{{ t("multiDbExecute.manualWarning") }}</p>
+          <p v-if="manualTransactionBlocked" class="w-full text-destructive">{{ t("multiDbExecute.manualUnsupported") }}</p>
+          <p v-else-if="manualTransaction" class="w-full">{{ t("multiDbExecute.manualWarning") }}</p>
           <span>{{ executionMode === "serial" ? t("multiDbExecute.serialContinueOnError") : t("multiDbExecute.parallelContinueOnError") }}</span>
           <span v-if="validating" class="inline-flex items-center gap-1"><Loader2 class="h-3 w-3 animate-spin" />{{ t("common.loading") }}</span>
           <span v-else-if="invalidTargetCount" class="text-destructive">{{ t("multiDbExecute.invalidTargetCount", { count: invalidTargetCount }) }}</span>

@@ -723,6 +723,25 @@ pub struct AiConversation {
     /// [`AiConversation::assistant_mode`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_action: Option<String>,
+    /// Plugin connections the user attached to this conversation's AI runs.
+    ///
+    /// Plugin tools are scoped to these connections (plus the target when it is
+    /// itself a plugin connection); a running connection that is not listed
+    /// contributes nothing. Absent/empty for legacy records means "nothing
+    /// attached", which is the safe default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_connection_ids: Vec<String>,
+    /// Whether the user pinned this conversation to the top of the history list
+    /// (#14226).
+    ///
+    /// `pinned_at` is deliberately separate from `updated_at`: pinning must not
+    /// change which conversation counts as "most recently used" (the
+    /// `restoreLastConversation` target), and it leaves room for a future
+    /// pin-order sort. Both fields default, so legacy rows load as unpinned.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1029,6 +1048,10 @@ pub fn uses_anthropic_messages_api(config: &AiConfig) -> bool {
         || matches!(config.provider, AiProvider::Custom) && config.api_style == AiApiStyle::AnthropicMessages
 }
 
+pub(crate) fn supports_openai_compatible_effort_levels(config: &AiConfig) -> bool {
+    matches!(config.provider, AiProvider::Custom | AiProvider::OpenaiCompatible) && !uses_anthropic_messages_api(config)
+}
+
 /// Whether the request route is derived from `api_style` (`/chat/completions`
 /// vs `/responses`) instead of an Anthropic-style `/messages` endpoint.
 ///
@@ -1213,6 +1236,7 @@ pub fn openai_stream_reasoning(event: &serde_json::Value) -> Option<&str> {
 }
 
 const MINIMAX_REASONING_DETAILS_PAYLOAD_KEY: &str = "minimax_reasoning_details";
+const MINIMAX_REASONING_CONTENT_PAYLOAD_KEY: &str = "minimax_reasoning_content";
 
 #[derive(Debug, Clone, Copy, Default)]
 enum MiniMaxStreamSemantics {
@@ -1342,6 +1366,7 @@ struct MiniMaxStreamState {
     semantics: MiniMaxStreamSemantics,
     content: MiniMaxTextAccumulator,
     reasoning_fallback: MiniMaxTextAccumulator,
+    reasoning_content: MiniMaxTextAccumulator,
     reasoning_details: Vec<MiniMaxReasoningDetailState>,
 }
 
@@ -1357,8 +1382,19 @@ impl MiniMaxStreamState {
             semantics,
             content: MiniMaxTextAccumulator::new(semantics),
             reasoning_fallback: MiniMaxTextAccumulator::new(semantics),
+            reasoning_content: MiniMaxTextAccumulator::new(semantics),
             reasoning_details: Vec::new(),
         }
+    }
+
+    fn process_tool_event(&mut self, event: &serde_json::Value) -> MiniMaxStreamDelta {
+        // Track Chat Completions delta.reasoning_content with the same regional
+        // stream semantics as display/details so Incremental endpoints preserve
+        // repeated tokens verbatim while Auto endpoints deduplicate cumulative snapshots.
+        if let Some(content) = event["choices"][0]["delta"]["reasoning_content"].as_str() {
+            self.reasoning_content.push(content);
+        }
+        self.process(event)
     }
 
     fn process(&mut self, event: &serde_json::Value) -> MiniMaxStreamDelta {
@@ -1397,13 +1433,12 @@ impl MiniMaxStreamState {
     }
 
     fn provider_payload(&self) -> Option<serde_json::Value> {
-        (!self.reasoning_details.is_empty()).then(|| {
-            let details =
-                self.reasoning_details.iter().map(MiniMaxReasoningDetailState::replay_value).collect::<Vec<_>>();
-            json!({
-                MINIMAX_REASONING_DETAILS_PAYLOAD_KEY: details,
-            })
-        })
+        if self.reasoning_details.is_empty() {
+            let content = self.reasoning_content.replay_text();
+            return (!content.is_empty()).then(|| json!({ MINIMAX_REASONING_CONTENT_PAYLOAD_KEY: content }));
+        }
+        let details = self.reasoning_details.iter().map(MiniMaxReasoningDetailState::replay_value).collect::<Vec<_>>();
+        Some(json!({ MINIMAX_REASONING_DETAILS_PAYLOAD_KEY: details }))
     }
 }
 
@@ -1592,8 +1627,8 @@ fn apply_chat_completion_thinking_toggle(body: &mut serde_json::Value, config: &
     }
 
     if matches!(config.provider, AiProvider::MiniMax) {
-        // Flash is adaptive-only, even when a saved legacy toggle is off.
-        if !config.model.trim().eq_ignore_ascii_case("MiniMax-M3.1-Flash") {
+        // Adaptive-only models cannot honor a saved legacy off toggle.
+        if !crate::ai_effort::minimax_uses_adaptive_effort(&config.model) {
             body["thinking"] = json!({ "type": "disabled" });
         }
     } else if matches!(config.provider, AiProvider::Ollama) {
@@ -1862,32 +1897,85 @@ fn emit_responses_function_call_item(
 // Validation helper
 // ---------------------------------------------------------------------------
 
-fn provider_requires_api_key(provider: &AiProvider) -> bool {
-    matches!(
-        provider,
-        AiProvider::Claude
-            | AiProvider::Openai
-            | AiProvider::Gemini
-            | AiProvider::Deepseek
-            | AiProvider::Kimi
-            | AiProvider::Qwen
-            | AiProvider::Zhipu
-            | AiProvider::MiniMax
-    )
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiApiKeyPolicy {
+    default_unknown_provider_requires_api_key: bool,
+    cli_providers: Vec<String>,
+    custom_endpoint_providers: Vec<String>,
+    official_provider_hosts: HashMap<String, Vec<String>>,
+    partner_preset_hosts: Vec<String>,
+}
+
+static AI_API_KEY_POLICY: LazyLock<AiApiKeyPolicy> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/ai-api-key-policy.json"))
+        .expect("crates/dbx-ai-provider/assets/ai-api-key-policy.json must be valid JSON")
+});
+
+fn normalize_policy_host(raw: &str) -> Option<String> {
+    let normalized = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn extract_http_endpoint_host(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    normalize_policy_host(url.host_str()?)
+}
+
+impl AiApiKeyPolicy {
+    fn contains_host(hosts: &[String], candidate: &str) -> bool {
+        hosts.iter().any(|entry| normalize_policy_host(entry).is_some_and(|host| host == candidate))
+    }
+
+    fn requires_api_key(&self, provider: &str, endpoint: &str) -> bool {
+        let normalized = provider.trim().to_ascii_lowercase();
+        if self.cli_providers.iter().any(|entry| entry.eq_ignore_ascii_case(&normalized)) {
+            return false;
+        }
+        let host = extract_http_endpoint_host(endpoint);
+        if self.custom_endpoint_providers.iter().any(|entry| entry.eq_ignore_ascii_case(&normalized)) {
+            return host.as_deref().is_some_and(|candidate| Self::contains_host(&self.partner_preset_hosts, candidate));
+        }
+        if let Some((_, official_hosts)) =
+            self.official_provider_hosts.iter().find(|(key, _)| key.eq_ignore_ascii_case(&normalized))
+        {
+            let has_valid_official_host = official_hosts.iter().any(|entry| normalize_policy_host(entry).is_some());
+            if !has_valid_official_host {
+                return self.default_unknown_provider_requires_api_key;
+            }
+            let Some(host) = host.as_deref() else {
+                return true;
+            };
+            return Self::contains_host(official_hosts, host) || Self::contains_host(&self.partner_preset_hosts, host);
+        }
+        self.default_unknown_provider_requires_api_key
+    }
+}
+
+fn provider_endpoint_requires_api_key(provider: &str, endpoint: &str) -> bool {
+    AI_API_KEY_POLICY.requires_api_key(provider, endpoint)
+}
+
+/// Evaluates whether an AI configuration requires a non-empty API key using
+/// the shared policy in `crates/dbx-ai-provider/assets/ai-api-key-policy.json`
+/// (consumed identically by the frontend `aiApiKeyPolicy.ts`) (#17136).
+fn config_requires_api_key(config: &AiConfig) -> bool {
+    provider_endpoint_requires_api_key(config.provider.as_str(), &config.endpoint)
 }
 
 fn normalized_api_key(config: &AiConfig) -> &str {
     config.api_key.trim()
-}
-
-fn is_jalapeno_config(config: &AiConfig) -> bool {
-    if !matches!(config.provider, AiProvider::OpenaiCompatible) {
-        return false;
-    }
-    reqwest::Url::parse(config.endpoint.trim())
-        .ok()
-        .and_then(|url| url.host_str().map(|host| host.eq_ignore_ascii_case("api.jalapeno-cloud.ai")))
-        .unwrap_or(false)
 }
 
 fn validate_config(config: &AiConfig) -> Result<(), String> {
@@ -1899,7 +1987,7 @@ fn validate_config(config: &AiConfig) -> Result<(), String> {
         return Err("MiniMax currently supports the Chat Completions API style in DBX; select Completions and retry"
             .to_string());
     }
-    if provider_requires_api_key(&config.provider) && config.api_key.trim().is_empty() {
+    if config_requires_api_key(config) && config.api_key.trim().is_empty() {
         return Err("API key is required".to_string());
     }
     if config.endpoint.trim().is_empty() {
@@ -1915,7 +2003,7 @@ fn validate_model_list_config(config: &AiConfig) -> Result<(), String> {
     if is_cli_provider(&config.provider) {
         return Ok(());
     }
-    if provider_requires_api_key(&config.provider) && config.api_key.trim().is_empty() {
+    if config_requires_api_key(config) && config.api_key.trim().is_empty() {
         return Err("API key is required".to_string());
     }
     resolve_model_list_endpoint(config).map(|_| ())
@@ -1924,9 +2012,6 @@ fn validate_model_list_config(config: &AiConfig) -> Result<(), String> {
 pub fn maybe_bearer_headers(config: &AiConfig) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if is_jalapeno_config(config) {
-        headers.insert("HTTP-Referer", HeaderValue::from_static("https://dbxio.com"));
-    }
     let api_key = normalized_api_key(config);
     if !api_key.is_empty() {
         headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| e.to_string())?);
@@ -2089,7 +2174,7 @@ fn parse_dynamic_effort_capability(
             return Some(capability);
         }
     }
-    let levels = effort
+    let declared_effort = effort
         .and_then(|value| {
             value
                 .get("supported_effort_levels")
@@ -2098,9 +2183,28 @@ fn parse_dynamic_effort_capability(
                 .or_else(|| value.get("levels"))
         })
         .or_else(|| model.get("supported_effort_levels"))
-        .or_else(|| model.get("supportedEffortLevels"))
-        .and_then(serde_json::Value::as_array)?;
-    crate::ai_effort::dynamic_enum_capability(levels.iter().filter_map(serde_json::Value::as_str), source)
+        .or_else(|| model.get("supportedEffortLevels"));
+    if let Some(capability) = declared_effort.and_then(serde_json::Value::as_array).and_then(|levels| {
+        crate::ai_effort::dynamic_enum_capability(levels.iter().filter_map(serde_json::Value::as_str), source.clone())
+    }) {
+        return Some(capability);
+    }
+
+    let reasoning_fields =
+        ["supported_reasoning_levels", "supportedReasoningLevels", "reasoning_levels", "reasoningLevels"];
+    let declared_reasoning = [effort, Some(model)]
+        .into_iter()
+        .flatten()
+        .flat_map(|metadata| reasoning_fields.iter().filter_map(|field| metadata.get(field)));
+    declared_reasoning.filter_map(serde_json::Value::as_array).find_map(|levels| {
+        let values = levels
+            .iter()
+            .filter_map(|level| level.as_str().or_else(|| level.get("effort").and_then(serde_json::Value::as_str)));
+        crate::ai_effort::dynamic_enum_capability(
+            values.filter(|value| crate::ai_effort::valid_custom_effort(value)),
+            source.clone(),
+        )
+    })
 }
 
 fn decorate_model_capabilities(config: &AiConfig, models: &mut [AiModelInfo]) {
@@ -2429,6 +2533,17 @@ pub async fn resolve_model_effort_core(config: &AiConfig, model_id: &str) -> Res
             .unwrap_or(AiEffortCapability::Unsupported));
     }
 
+    if supports_openai_compatible_effort_levels(config) {
+        let capability = list_models_core(config)
+            .await
+            .ok()
+            .and_then(|models| models.into_iter().find(|model| model.id == model_id))
+            .and_then(|model| model.effort_capability);
+        if let Some(capability) = capability {
+            return Ok(capability);
+        }
+    }
+
     if matches!(config.provider, AiProvider::Claude) {
         let client = build_ai_http_client(config, 30)?;
         let mut url = reqwest::Url::parse(&resolve_model_list_endpoint(config)?)
@@ -2496,10 +2611,23 @@ pub async fn call_claude(client: &reqwest::Client, request: AiCompletionRequest)
         .to_string())
 }
 
-fn minimax_reasoning_details_from_tool_calls(tool_calls: &[ToolCallRef]) -> Option<serde_json::Value> {
-    tool_calls.iter().filter_map(|tool_call| tool_call.provider_payload.as_ref()).find_map(|payload| {
-        payload.get(MINIMAX_REASONING_DETAILS_PAYLOAD_KEY).filter(|details| details.is_array()).cloned()
-    })
+fn apply_minimax_tool_reasoning(item: &mut serde_json::Value, tool_calls: &[ToolCallRef]) {
+    if let Some(details) = tool_calls
+        .iter()
+        .filter_map(|call| call.provider_payload.as_ref())
+        .find_map(|payload| payload.get(MINIMAX_REASONING_DETAILS_PAYLOAD_KEY).filter(|details| details.is_array()))
+    {
+        item["reasoning_details"] = details.clone();
+        return;
+    }
+    if let Some(content) = tool_calls.iter().filter_map(|call| call.provider_payload.as_ref()).find_map(|payload| {
+        payload
+            .get(MINIMAX_REASONING_CONTENT_PAYLOAD_KEY)
+            .and_then(|text| text.as_str())
+            .filter(|text| !text.is_empty())
+    }) {
+        item["reasoning_content"] = json!(content);
+    }
 }
 
 fn build_openai_chat_messages(
@@ -2538,9 +2666,7 @@ fn build_openai_chat_messages(
                 })
                 .collect::<Vec<_>>());
             if matches!(config.provider, AiProvider::MiniMax) {
-                if let Some(reasoning_details) = minimax_reasoning_details_from_tool_calls(&message.tool_calls) {
-                    item["reasoning_details"] = reasoning_details;
-                }
+                apply_minimax_tool_reasoning(&mut item, &message.tool_calls);
             }
         }
         item
@@ -3451,6 +3577,24 @@ fn log_test_connection_result(config: &AiConfig, result: &Result<AiTestConnectio
     }
 }
 
+/// Whether the message mentions an HTTP 5xx status ("HTTP 500", "status 503",
+/// "http 502 bad gateway"). Plain string scanning keeps this crate free of a
+/// regex dependency.
+fn mentions_server_error_status(lower: &str) -> bool {
+    for marker in ["http ", "status ", "code "] {
+        let mut rest = lower;
+        while let Some(position) = rest.find(marker) {
+            let tail = &rest[position + marker.len()..];
+            let bytes = tail.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'5' && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit() {
+                return true;
+            }
+            rest = &rest[position + marker.len()..];
+        }
+    }
+    false
+}
+
 fn classify_error(msg: &str) -> &'static str {
     // An explicit `[category]` tag wins over keyword matching: its producer
     // inspected the underlying error (e.g. `reqwest::Error::is_dns`) instead of
@@ -3498,8 +3642,18 @@ fn classify_error(msg: &str) -> &'static str {
         "tokenLimit"
     } else if lower.contains("safety filter") || lower.contains("prompt was blocked") {
         "safety"
+    } else if mentions_server_error_status(&lower) && !lower.contains("502") && !lower.contains("503") {
+        // A 5xx the network branch does not already claim (502/503 are transport
+        // shapes and stay retryable `network`) says nothing about the key or the
+        // model, so it gets its own category instead of falling through to
+        // `unknown` — #15393: "API error (HTTP 500: empty response body)" told
+        // the user nothing about where the failure came from.
+        "serverError"
     } else if lower.contains("no text")
         || lower.contains("response body was empty")
+        // The provider-side wording is "empty response body" — a different word
+        // order than the stream-side "response body was empty" (#15393).
+        || lower.contains("empty response body")
         || lower.contains("no sse data events")
         || lower.contains("without text")
     {
@@ -4754,7 +4908,7 @@ async fn stream_openai_with_tools(
                                 }
                                 // Reasoning
                                 if is_minimax {
-                                    let delta = minimax_state.process(&event);
+                                    let delta = minimax_state.process_tool_event(&event);
                                     if let Some(reasoning) = delta.reasoning {
                                         emitted.store(true, std::sync::atomic::Ordering::Relaxed);
                                         on_event(StreamToolEvent::Chunk(AiStreamChunk {
@@ -5348,24 +5502,25 @@ mod tests {
         append_gemini_model_parts, apply_chat_completion_thinking_toggle, build_ai_http_client, build_gemini_contents,
         build_openai_chat_messages, build_responses_input_with_tools, build_responses_input_with_tools_variant,
         call_claude, call_openai_compatible, classify_error, claude_headers, claude_system_prompt, complete,
-        decorate_chat_completion_body, drain_next_stream_line, emit_gemini_tool_call_parts,
+        config_requires_api_key, decorate_chat_completion_body, drain_next_stream_line, emit_gemini_tool_call_parts,
         emit_responses_function_call_item, explicit_error_category, format_request_error, format_response_body_error,
         gemini_text, is_agens_endpoint, is_kimi_model, is_retryable_error, list_models_core, maybe_bearer_headers,
         maybe_tag_retry_after, measure_first_stream_chunk, merge_global_max_retries, minimax_stream_semantics,
         ollama_selected_model_tool_support, openai_message_content, openai_response_text, openai_stream_reasoning,
         openai_stream_text, output_limit_finish_reason, parse_dynamic_effort_capability,
         parse_gemini_model_list_response, parse_model_list_response, parse_retry_after, parse_retry_after_secs,
-        provider_requires_api_key, redact_secrets, redact_url_query, resolve_endpoint, resolve_gemini_stream_endpoint,
-        resolve_model_effort_core, resolve_model_list_endpoint, resolve_ollama_show_endpoint, responses_function_tool,
-        responses_max_output_tokens, responses_stream_text, responses_text, responses_token_usage,
-        retain_ollama_completion_models, retry_after_secs, set_chat_completion_token_limit, stream, stream_claude,
-        stream_claude_with_tools, stream_data_payload, stream_error, stream_openai_with_tools, stream_with_tools,
-        test_connection_core, uses_anthropic_messages_api, validate_config, validate_model_list_config, with_retry,
-        with_stream_retry, AiApiStyle, AiAssistantMode, AiAuthMethod, AiCapabilitySource, AiChatSelectionState,
-        AiCompletionRequest, AiConfig, AiEffortCapability, AiEffortOption, AiEffortSelection, AiInlineImage, AiMessage,
-        AiModelInfo, AiProvider, AiReasoningLevel, MiniMaxStreamDelta, MiniMaxStreamState, MiniMaxTextAccumulator,
-        StreamToolEvent, StreamingToolCallAccumulator, ToolCallRef, AUTHORIZATION, CLAUDE_DEFAULT_SYSTEM, CONTENT_TYPE,
-        MINIMAX_REASONING_DETAILS_PAYLOAD_KEY, TEST_PROMPT,
+        provider_endpoint_requires_api_key, redact_secrets, redact_url_query, resolve_endpoint,
+        resolve_gemini_stream_endpoint, resolve_model_effort_core, resolve_model_list_endpoint,
+        resolve_ollama_show_endpoint, responses_function_tool, responses_max_output_tokens, responses_stream_text,
+        responses_text, responses_token_usage, retain_ollama_completion_models, retry_after_secs,
+        set_chat_completion_token_limit, stream, stream_claude, stream_claude_with_tools, stream_data_payload,
+        stream_error, stream_openai_with_tools, stream_with_tools, test_connection_core, uses_anthropic_messages_api,
+        validate_config, validate_model_list_config, with_retry, with_stream_retry, AiApiKeyPolicy, AiApiStyle,
+        AiAssistantMode, AiAuthMethod, AiCapabilitySource, AiChatSelectionState, AiCompletionRequest, AiConfig,
+        AiEffortCapability, AiEffortOption, AiEffortSelection, AiInlineImage, AiMessage, AiModelInfo, AiProvider,
+        AiReasoningLevel, MiniMaxStreamDelta, MiniMaxStreamState, MiniMaxTextAccumulator, StreamToolEvent,
+        StreamingToolCallAccumulator, ToolCallRef, AI_API_KEY_POLICY, AUTHORIZATION, CLAUDE_DEFAULT_SYSTEM,
+        CONTENT_TYPE, MINIMAX_REASONING_CONTENT_PAYLOAD_KEY, MINIMAX_REASONING_DETAILS_PAYLOAD_KEY, TEST_PROMPT,
     };
     use super::{redacted_http_detail, sensitive_values};
 
@@ -5756,41 +5911,43 @@ mod tests {
         (format!("http://{address}"), server)
     }
 
-    async fn spawn_model_discovery_and_stream_server() -> (String, tokio::task::JoinHandle<CapturedJsonRequest>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn read_test_http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
 
-        async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            let header_end = loop {
-                if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break index + 4;
-                }
-                let read = socket.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "request ended before headers were complete");
-                request.extend_from_slice(&chunk[..read]);
-            };
-            let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap_or_default();
-            while request.len() < header_end + content_length {
-                let read = socket.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "request ended before body was complete");
-                request.extend_from_slice(&chunk[..read]);
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
             }
-            (headers, request[header_end..header_end + content_length].to_vec())
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "request ended before headers were complete");
+            request.extend_from_slice(&chunk[..read]);
+        };
+        let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or_default();
+        while request.len() < header_end + content_length {
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "request ended before body was complete");
+            request.extend_from_slice(&chunk[..read]);
         }
+        (headers, request[header_end..header_end + content_length].to_vec())
+    }
+
+    async fn spawn_model_discovery_and_stream_server() -> (String, tokio::task::JoinHandle<CapturedJsonRequest>) {
+        use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut model_socket, _) = listener.accept().await.unwrap();
-            let (model_headers, _) = read_request(&mut model_socket).await;
+            let (model_headers, _) = read_test_http_request(&mut model_socket).await;
             assert!(model_headers.starts_with("GET /v1/models "));
             let model_body = r#"{"data":[{"id":"discovered-model"}]}"#;
             let model_response = format!(
@@ -5800,7 +5957,7 @@ mod tests {
             model_socket.write_all(model_response.as_bytes()).await.unwrap();
 
             let (mut stream_socket, _) = listener.accept().await.unwrap();
-            let (stream_headers, stream_body) = read_request(&mut stream_socket).await;
+            let (stream_headers, stream_body) = read_test_http_request(&mut stream_socket).await;
             assert!(stream_headers.starts_with("POST /v1/messages "));
             let stream_response_body =
                 "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n";
@@ -6453,6 +6610,21 @@ mod tests {
     }
 
     #[test]
+    fn classifies_server_errors_and_empty_bodies_for_gateway_failures() {
+        // 自建网关/代理返回 5xx 且 body 为空：应指向服务端，而不是笼统的 unknown
+        assert_eq!(classify_error("API error (HTTP 500: empty response body)"), "serverError");
+        // 502/503 是传输层形态，保持既有 network 分类（可重试），不被 serverError 抢走
+        assert_eq!(classify_error("HTTP 502 Bad Gateway"), "network");
+        assert_eq!(classify_error("status 503 service unavailable"), "network");
+        // 5xx 之前的既有分类优先（429 仍是限流、504 仍是超时）
+        assert_eq!(classify_error("HTTP 429: empty response body"), "rateLimit");
+        assert_eq!(classify_error("HTTP 504: gateway timeout"), "timeout");
+        // HTTP 成功但 body 为空：emptyResponse（两种语序都要命中）
+        assert_eq!(classify_error("AI stream response body was empty after HTTP success"), "emptyResponse");
+        assert_eq!(classify_error("empty response body"), "emptyResponse");
+    }
+
+    #[test]
     fn classifies_google_api_error_codes() {
         assert_eq!(classify_error("HTTP 403: API_KEY_INVALID"), "auth");
         assert_eq!(classify_error("HTTP 404: model is not supported for generateContent"), "modelNotFound");
@@ -6796,18 +6968,181 @@ mod tests {
             assert!(maybe_bearer_headers(&config).unwrap().get(AUTHORIZATION).is_none());
         }
 
-        for provider in [
+        for (provider, official_endpoint) in [
+            (AiProvider::Claude, "https://api.anthropic.com/v1/messages"),
+            (AiProvider::Openai, "https://api.openai.com/v1/chat/completions"),
+            (AiProvider::Gemini, "https://generativelanguage.googleapis.com"),
+            (AiProvider::Deepseek, "https://api.deepseek.com/v1"),
+            (AiProvider::Kimi, "https://api.kimi.com/coding/"),
+            (AiProvider::Qwen, "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            (AiProvider::Zhipu, "https://open.bigmodel.cn/api/paas/v4"),
+            (AiProvider::MiniMax, "https://api.minimax.io/v1"),
+        ] {
+            let official = AiConfig {
+                max_output_tokens: None,
+                provider: provider.clone(),
+                endpoint: official_endpoint.to_string(),
+                ..base.clone()
+            };
+            assert_eq!(validate_config(&official).unwrap_err(), "API key is required");
+            assert_eq!(validate_model_list_config(&official).unwrap_err(), "API key is required");
+
+            // Custom / self-hosted endpoints pointed to by built-in providers must allow keyless access (#17136).
+            let custom = AiConfig { max_output_tokens: None, provider, ..base.clone() };
+            assert!(validate_config(&custom).is_ok());
+            assert!(validate_model_list_config(&custom).is_ok());
+            assert!(maybe_bearer_headers(&custom).unwrap().get(AUTHORIZATION).is_none());
+        }
+
+        for partner_endpoint in [
+            "https://apinebula.ai/v1",
+            "https://apinebula.ai/v1/chat/completions",
+            "https://api.modelgo.ai/v1",
+            "https://www.packyapi.ai/v1",
+        ] {
+            let partner = AiConfig {
+                max_output_tokens: None,
+                provider: AiProvider::OpenaiCompatible,
+                endpoint: partner_endpoint.to_string(),
+                ..base.clone()
+            };
+            assert_eq!(validate_config(&partner).unwrap_err(), "API key is required");
+            assert_eq!(validate_model_list_config(&partner).unwrap_err(), "API key is required");
+        }
+    }
+
+    #[test]
+    fn ai_api_key_policy_matches_shared_conformance_cases() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PolicyCase {
+            provider: String,
+            endpoint: String,
+            requires_api_key: bool,
+        }
+
+        let cases: Vec<PolicyCase> =
+            serde_json::from_str(include_str!("../tests/ai-api-key-policy-cases.json")).unwrap();
+        assert!(!cases.is_empty());
+
+        for case in cases {
+            assert_eq!(
+                provider_endpoint_requires_api_key(&case.provider, &case.endpoint),
+                case.requires_api_key,
+                "provider={} endpoint={}",
+                case.provider,
+                case.endpoint
+            );
+
+            if let Ok(provider) = serde_json::from_value::<AiProvider>(serde_json::json!(case.provider)) {
+                let config = AiConfig {
+                    api_key: String::new(),
+                    endpoint: case.endpoint.clone(),
+                    model: "test-model".to_string(),
+                    ..test_config(provider)
+                };
+                assert_eq!(
+                    config_requires_api_key(&config),
+                    case.requires_api_key,
+                    "config_requires_api_key mismatch for provider={} endpoint={}",
+                    case.provider,
+                    case.endpoint
+                );
+                if case.requires_api_key {
+                    assert_eq!(
+                        validate_config(&config).unwrap_err(),
+                        "API key is required",
+                        "validate_config must require key for provider={} endpoint={}",
+                        case.provider,
+                        case.endpoint
+                    );
+                    assert_eq!(
+                        validate_model_list_config(&config).unwrap_err(),
+                        "API key is required",
+                        "validate_model_list_config must require key for provider={} endpoint={}",
+                        case.provider,
+                        case.endpoint
+                    );
+                } else if !case.endpoint.trim().is_empty() {
+                    assert!(
+                        validate_config(&config).is_ok(),
+                        "validate_config must allow keyless provider={} endpoint={}",
+                        case.provider,
+                        case.endpoint
+                    );
+                    assert!(
+                        validate_model_list_config(&config).is_ok(),
+                        "validate_model_list_config must allow keyless provider={} endpoint={}",
+                        case.provider,
+                        case.endpoint
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ai_api_key_policy_classifies_all_rust_providers_without_overlap_or_empty_official_hosts() {
+        let all_providers = [
             AiProvider::Claude,
+            AiProvider::AnthropicCompatible,
             AiProvider::Openai,
             AiProvider::Gemini,
             AiProvider::Deepseek,
+            AiProvider::Kimi,
             AiProvider::Qwen,
+            AiProvider::Zhipu,
             AiProvider::MiniMax,
-        ] {
-            let config = AiConfig { max_output_tokens: None, provider, ..base.clone() };
-            assert_eq!(validate_config(&config).unwrap_err(), "API key is required");
-            assert_eq!(validate_model_list_config(&config).unwrap_err(), "API key is required");
+            AiProvider::Ollama,
+            AiProvider::OpenaiCompatible,
+            AiProvider::CodexCli,
+            AiProvider::ClaudeCodeCli,
+            AiProvider::PiAgentCli,
+            AiProvider::OpenCodeCli,
+            AiProvider::CursorCli,
+            AiProvider::GrokCli,
+            AiProvider::CodeBuddyCli,
+            AiProvider::QoderCli,
+            AiProvider::Custom,
+        ];
+
+        assert!(AI_API_KEY_POLICY.default_unknown_provider_requires_api_key);
+        assert!(!AI_API_KEY_POLICY.partner_preset_hosts.is_empty());
+
+        for provider in all_providers {
+            let id = provider.as_str();
+            let in_cli = AI_API_KEY_POLICY.cli_providers.iter().any(|entry| entry == id);
+            let in_custom = AI_API_KEY_POLICY.custom_endpoint_providers.iter().any(|entry| entry == id);
+            let in_official = AI_API_KEY_POLICY.official_provider_hosts.contains_key(id);
+            let memberships = usize::from(in_cli) + usize::from(in_custom) + usize::from(in_official);
+            assert_eq!(memberships, 1, "provider `{id}` must belong to exactly one policy category");
         }
+
+        for (provider, hosts) in &AI_API_KEY_POLICY.official_provider_hosts {
+            assert!(!hosts.is_empty(), "officialProviderHosts.{provider} must not be empty");
+        }
+    }
+
+    #[test]
+    fn ai_api_key_policy_fails_closed_for_empty_official_hosts_and_unknown_providers() {
+        let policy = AiApiKeyPolicy {
+            default_unknown_provider_requires_api_key: true,
+            cli_providers: vec!["codex-cli".to_string()],
+            custom_endpoint_providers: vec!["openai-compatible".to_string()],
+            official_provider_hosts: HashMap::from([
+                ("empty-hosts-cloud".to_string(), Vec::new()),
+                ("blank-hosts-cloud".to_string(), vec!["   ".to_string(), "...".to_string()]),
+            ]),
+            partner_preset_hosts: vec!["apinebula.ai".to_string()],
+        };
+
+        assert!(policy.requires_api_key("empty-hosts-cloud", "http://localhost:8080/v1"));
+        assert!(policy.requires_api_key("blank-hosts-cloud", "http://localhost:8080/v1"));
+        assert!(policy.requires_api_key("unknown-provider", "http://localhost:8080/v1"));
+        assert!(policy.requires_api_key("unknown-provider", ""));
+        assert!(!policy.requires_api_key("codex-cli", "https://apinebula.ai/v1"));
+        assert!(policy.requires_api_key("openai-compatible", "https://apinebula.ai/v1"));
+        assert!(!policy.requires_api_key("openai-compatible", "http://localhost:8080/v1"));
     }
 
     #[test]
@@ -7039,7 +7374,7 @@ mod tests {
         assert!(!uses_anthropic_messages_api(&config));
         assert_eq!(resolve_endpoint(&config), "https://api.minimax.io/v1/chat/completions");
         assert_eq!(resolve_model_list_endpoint(&config).unwrap(), "https://api.minimax.io/v1/models");
-        assert!(provider_requires_api_key(&config.provider));
+        assert!(config_requires_api_key(&config));
 
         let china =
             AiConfig { max_output_tokens: None, endpoint: "https://api.minimaxi.com/v1".to_string(), ..config.clone() };
@@ -7074,7 +7409,7 @@ mod tests {
 
         assert_eq!(resolve_endpoint(&config), "https://api.moonshot.cn/v1/chat/completions");
         assert_eq!(resolve_model_list_endpoint(&config).unwrap(), "https://api.moonshot.cn/v1/models");
-        assert!(provider_requires_api_key(&config.provider));
+        assert!(config_requires_api_key(&config));
         assert_eq!(
             validate_config(&AiConfig { api_key: String::new(), ..config.clone() }).unwrap_err(),
             "API key is required"
@@ -7339,22 +7674,6 @@ mod tests {
 
         config.custom_headers = HashMap::from([("X-Test".to_string(), "bad\r\nvalue".to_string())]);
         assert!(maybe_bearer_headers(&config).unwrap_err().contains("Invalid AI custom header value"));
-    }
-
-    #[test]
-    fn jalapeno_requests_include_dbx_referer() {
-        let mut config = test_config(AiProvider::OpenaiCompatible);
-        config.endpoint = "https://api.jalapeno-cloud.ai/v1".to_string();
-
-        let headers = maybe_bearer_headers(&config).unwrap();
-        assert_eq!(headers.get("HTTP-Referer").unwrap(), "https://dbxio.com");
-
-        config.endpoint = "https://api.jalapeno-cloud.ai.example.com/v1".to_string();
-        assert!(maybe_bearer_headers(&config).unwrap().get("HTTP-Referer").is_none());
-
-        config.endpoint = "https://api.jalapeno-cloud.ai/v1".to_string();
-        config.provider = AiProvider::Custom;
-        assert!(maybe_bearer_headers(&config).unwrap().get("HTTP-Referer").is_none());
     }
 
     #[test]
@@ -8401,7 +8720,7 @@ mod tests {
         let (endpoint, server) = spawn_json_capture_server(
             "application/json",
             r#"{"data":[
-            {"id":"MiniMax-M2.7"},{"id":"MiniMax-M3"},{"id":"MiniMax-M3.1-Flash"}
+            {"id":"MiniMax-M2.7"},{"id":"MiniMax-M3"},{"id":"MiniMax-M4"},{"id":"MiniMax-M3.1-Flash"}
         ]}"#,
         )
         .await;
@@ -8410,15 +8729,15 @@ mod tests {
         let models = list_models_core(&config).await.unwrap();
         assert_eq!(
             models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
-            ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+            ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"]
         );
         assert_eq!(config.model, "MiniMax-M2.7");
         assert!(server.await.unwrap().headers.starts_with("GET /v1/models "));
     }
 
     #[tokio::test]
-    async fn minimax_flash_completion_preserves_model_and_serializes_supported_effort() {
-        for model in ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "private-model"] {
+    async fn minimax_completion_preserves_model_and_serializes_supported_effort() {
+        for model in ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "private-model"] {
             for effort in [None, Some(AiEffortSelection::ProviderDefault)] {
                 let (endpoint, server) =
                     spawn_json_capture_server("application/json", r#"{"choices":[{"message":{"content":"ok"}}]}"#)
@@ -8432,7 +8751,7 @@ mod tests {
                 assert_eq!(captured.body["model"], model);
                 assert_eq!(captured.body["reasoning_split"], true);
                 assert!(captured.body.get("reasoning_effort").is_none());
-                if model == "MiniMax-M3.1-Flash" || effort.is_some() {
+                if matches!(model, "MiniMax-M4" | "MiniMax-M3.1-Flash") || effort.is_some() {
                     assert!(captured.body.get("thinking").is_none());
                 } else {
                     assert_eq!(captured.body["thinking"]["type"], "disabled");
@@ -8440,17 +8759,193 @@ mod tests {
                 assert!(captured.body.get("service_tier").is_none());
             }
         }
-        for effort in ["low", "medium", "high", "xhigh", "max"] {
-            let (endpoint, server) =
-                spawn_json_capture_server("application/json", r#"{"choices":[{"message":{"content":"ok"}}]}"#).await;
-            let mut request = minimax_test_request(endpoint.trim_end_matches("/messages"));
-            request.config.model = "MiniMax-M3.1-Flash".to_string();
-            request.config.runtime_effort = Some(AiEffortSelection::Enum(effort.to_string()));
-            assert_eq!(complete(&request).await.unwrap(), "ok");
-            let captured = server.await.unwrap();
-            assert_eq!(captured.body["reasoning_effort"], effort);
-            assert!(captured.body.get("thinking").is_none());
+        for model in ["MiniMax-M4", "MiniMax-M3.1-Flash"] {
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                let (endpoint, server) =
+                    spawn_json_capture_server("application/json", r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+                        .await;
+                let mut request = minimax_test_request(endpoint.trim_end_matches("/messages"));
+                request.config.model = model.to_string();
+                request.config.runtime_effort = Some(AiEffortSelection::Enum(effort.to_string()));
+                assert_eq!(complete(&request).await.unwrap(), "ok");
+                let captured = server.await.unwrap();
+                assert_eq!(captured.body["reasoning_effort"], effort);
+                assert!(captured.body.get("thinking").is_none());
+            }
         }
+    }
+
+    #[test]
+    fn minimax_tool_followup_replays_plain_reasoning_when_no_details_were_returned() {
+        let mut config = minimax_test_config("https://api.minimaxi.com/v1");
+        config.model = "MiniMax-M4".into();
+        let mut state = MiniMaxStreamState::new(minimax_stream_semantics(&config));
+        let mut displayed = String::new();
+        for text in ["Check", " slot", " slot"] {
+            if let Some(delta) = state
+                .process_tool_event(&serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]}))
+                .reasoning
+            {
+                displayed.push_str(&delta);
+            }
+        }
+        assert_eq!(displayed, "Check slot slot");
+        let message = AiMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            images: vec![],
+            tool_call_id: None,
+            tool_calls: vec![ToolCallRef {
+                id: "call_1".into(),
+                name: "lookup_color".into(),
+                arguments: serde_json::json!({"slot": 23}),
+                provider_payload: state.provider_payload(),
+            }],
+        };
+        let messages = build_openai_chat_messages(&config, "system", std::slice::from_ref(&message));
+        assert_eq!(messages[1]["reasoning_content"], "Check slot slot");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+        assert!(messages[1].get("reasoning_details").is_none());
+        config.provider = AiProvider::OpenaiCompatible;
+        let messages = build_openai_chat_messages(&config, "system", &[message]);
+        assert!(messages[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn minimax_auto_tool_stream_deduplicates_cumulative_reasoning_content_for_replay() {
+        let mut state = MiniMaxStreamState::default();
+        let mut displayed = String::new();
+        for snapshot in ["Inspect", "Inspect schema", "Inspect schema now"] {
+            if let Some(delta) = state
+                .process_tool_event(&serde_json::json!({"choices": [{"delta": {"reasoning_content": snapshot}}]}))
+                .reasoning
+            {
+                displayed.push_str(&delta);
+            }
+        }
+        assert_eq!(displayed, "Inspect schema now");
+        assert_eq!(
+            state.provider_payload(),
+            Some(serde_json::json!({
+                MINIMAX_REASONING_CONTENT_PAYLOAD_KEY: "Inspect schema now",
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn minimax_tool_stream_preserves_plain_reasoning_content_for_replay() {
+        let response = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Inspect\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Inspect slot 23\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup_color\",\"arguments\":\"{\\\"slot\\\":23}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (capture_endpoint, server) = spawn_json_capture_server("text/event-stream", response).await;
+        let endpoint = capture_endpoint.trim_end_matches("/v1/messages").to_string();
+        let mut request = minimax_test_request(endpoint);
+        request.config.model = "MiniMax-M4".to_string();
+        request.config.enable_thinking = false;
+        request.config.runtime_effort = Some(AiEffortSelection::Enum("high".to_string()));
+        request.messages.push(AiMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: vec![],
+            tool_call_id: None,
+            tool_calls: vec![ToolCallRef {
+                id: "previous_call".to_string(),
+                name: "lookup_color".to_string(),
+                arguments: serde_json::json!({"slot": 23}),
+                provider_payload: Some(serde_json::json!({
+                    MINIMAX_REASONING_CONTENT_PAYLOAD_KEY: "Check slot 23"
+                })),
+            }],
+        });
+        request.messages.push(AiMessage {
+            role: "tool".to_string(),
+            content: "cobalt".to_string(),
+            images: vec![],
+            tool_call_id: Some("previous_call".to_string()),
+            tool_calls: vec![],
+        });
+        let tools = [crate::agent_events::ToolDefinition {
+            name: "lookup_color".into(),
+            description: "Lookup color".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"slot": {"type": "integer"}}}),
+            read_only: true,
+            parallel_ok: true,
+        }];
+        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = chunks.clone();
+
+        let (calls, _) = stream_with_tools(
+            &request.config,
+            &request,
+            "minimax-m4-tool-test",
+            &tools,
+            &Notify::new(),
+            move |chunk| observed.lock().unwrap().push(chunk),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "lookup_color");
+        assert_eq!(calls[0].arguments, serde_json::json!({"slot": 23}));
+        assert_eq!(
+            calls[0].provider_payload,
+            Some(serde_json::json!({
+                MINIMAX_REASONING_CONTENT_PAYLOAD_KEY: "Inspect slot 23"
+            }))
+        );
+        assert_eq!(
+            chunks.lock().unwrap().iter().filter_map(|chunk| chunk.reasoning_delta.as_deref()).collect::<String>(),
+            "Inspect slot 23"
+        );
+
+        let captured = server.await.unwrap();
+        assert_eq!(captured.body["model"], "MiniMax-M4");
+        assert_eq!(captured.body["reasoning_effort"], "high");
+        assert!(captured.body.get("thinking").is_none());
+        assert_eq!(captured.body["messages"][2]["reasoning_content"], "Check slot 23");
+        assert!(captured.body["messages"][2].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn minimax_tool_history_prefers_reasoning_details_over_plain_reasoning_across_calls() {
+        let details = serde_json::json!([{
+            "type": "reasoning.text",
+            "text": "Structured reasoning"
+        }]);
+        let message = AiMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: Vec::new(),
+            tool_call_id: None,
+            tool_calls: vec![
+                ToolCallRef {
+                    id: "call_1".to_string(),
+                    name: "list_tables".to_string(),
+                    arguments: serde_json::json!({}),
+                    provider_payload: Some(serde_json::json!({
+                        MINIMAX_REASONING_CONTENT_PAYLOAD_KEY: "Plain reasoning"
+                    })),
+                },
+                ToolCallRef {
+                    id: "call_2".to_string(),
+                    name: "list_tables".to_string(),
+                    arguments: serde_json::json!({}),
+                    provider_payload: Some(serde_json::json!({
+                        MINIMAX_REASONING_DETAILS_PAYLOAD_KEY: details
+                    })),
+                },
+            ],
+        };
+
+        let config = minimax_test_config("https://api.minimaxi.com/v1");
+        let messages = build_openai_chat_messages(&config, "system", &[message]);
+        assert_eq!(messages[1]["reasoning_details"], details);
+        assert!(messages[1].get("reasoning_content").is_none());
     }
 
     #[test]
@@ -8866,6 +9361,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_test_http_request(&mut socket).await;
+            assert!(headers.starts_with("POST /v1/chat/completions "));
+            assert!(!body.is_empty());
             let payload =
                 concat!("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},", "\"finish_reason\":\"stop\"}]}\n\n");
             let response = format!(
@@ -8951,7 +9449,7 @@ mod tests {
         .await
         .expect("stream should finish after the finish_reason grace period");
 
-        assert!(result.is_ok());
+        result.expect("stream should succeed after the finish_reason grace period");
         assert!(events
             .lock()
             .unwrap()
@@ -10053,6 +10551,32 @@ mod tests {
         assert!(result.is_ok(), "the Responses stream must connect: {result:?}");
     }
 
+    /// Built-in `openai` pointed at a keyless custom / self-hosted endpoint must
+    /// be testable directly during configuration and return OK (#17136).
+    #[tokio::test]
+    async fn test_connection_core_accepts_keyless_custom_openai_endpoint() {
+        let (url, count, _request_lines, server) =
+            spawn_scripted_stream_server(vec![Some(CHAT_STREAM_WITH_TEXT.to_string())]).await;
+        let config: AiConfig = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "apiKey": "",
+            "model": "qwen-local",
+            "endpoint": format!("{url}/v1/chat/completions"),
+            "apiStyle": "completions",
+            "maxRetries": 0,
+        }))
+        .unwrap();
+
+        let result = test_connection_core(&config).await;
+        let requests = count.load(std::sync::atomic::Ordering::SeqCst);
+        server.abort();
+
+        let ok = result.expect("keyless custom OpenAI endpoint must connect when server responds OK");
+        assert!(ok.success);
+        assert!(ok.message.starts_with("OK"), "unexpected message: {}", ok.message);
+        assert_eq!(requests, 1);
+    }
+
     /// A dropped connection must be retried and must recover on the next
     /// attempt (mode A of the report).
     #[tokio::test]
@@ -10085,5 +10609,28 @@ mod tests {
         assert!(error.contains("without text"), "unexpected error: {error}");
         assert!(error.contains("[emptyResponse]"), "unexpected category: {error}");
         assert_eq!(requests, 3, "expected 1 attempt + 2 retries, got {requests}");
+    }
+
+    #[test]
+    fn parse_dynamic_effort_capability_reads_reasoning_levels_and_objects() {
+        let model = serde_json::json!({
+            "id": "gateway-model",
+            "supported_reasoning_levels": [
+                { "effort": "low" },
+                "medium",
+                { "effort": "high" },
+                "bad\nvalue",
+                "high"
+            ]
+        });
+        let cap = parse_dynamic_effort_capability(&model, AiCapabilitySource::ProviderApi)
+            .expect("expected reasoning levels capability");
+        match cap {
+            AiEffortCapability::Enum { options, .. } => {
+                let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+                assert_eq!(ids, vec!["low", "medium", "high"]);
+            }
+            other => panic!("expected Enum capability, got {other:?}"),
+        }
     }
 }

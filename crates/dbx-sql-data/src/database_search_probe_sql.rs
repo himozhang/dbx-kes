@@ -82,7 +82,10 @@ fn probe_branch_sql(
         _ if database_type == Some(DatabaseType::Teradata) => {
             format!("SELECT TOP {limit} 1 FROM {qualified_table} WHERE ({where_clause})")
         }
-        TablePaginationStrategy::SqlServerTop | TablePaginationStrategy::IrisTop => {
+        // Totality arm: the guard above already handled Teradata.
+        TablePaginationStrategy::SqlServerTop
+        | TablePaginationStrategy::IrisTop
+        | TablePaginationStrategy::TeradataTop => {
             format!("SELECT TOP {limit} 1 FROM {qualified_table} WHERE ({where_clause})")
         }
         TablePaginationStrategy::InformixFirst => {
@@ -98,9 +101,11 @@ fn probe_branch_sql(
             format!("SELECT 1 FROM {qualified_table} WHERE ({where_clause}) AND ROWNUM <= {limit}")
         }
         // 这些策略没有服务端限额可用，COUNT 会数完所有命中行——正确性不变，代价交给调用方批次控制。
+        // OffsetLimit（Trino/PrestoDB，#16800）同样只受 `LIMIT` 限额，探针从不带 OFFSET。
         TablePaginationStrategy::AgentMaxRows
         | TablePaginationStrategy::QuestDbLimit
         | TablePaginationStrategy::LimitOffset
+        | TablePaginationStrategy::OffsetLimit
         | TablePaginationStrategy::Unbounded => {
             format!("SELECT 1 FROM {qualified_table} WHERE ({where_clause}) LIMIT {limit}")
         }

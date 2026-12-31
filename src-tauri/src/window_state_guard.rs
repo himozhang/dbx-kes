@@ -18,8 +18,8 @@
 //! save (including the one at exit) without reading it first, so any extra
 //! field there is dropped. On macOS, whose displays share one point frame, DBX
 //! restores that geometry with `LogicalPosition`/`LogicalSize`, which tao
-//! applies without converting. Other platforms keep the plugin's physical round
-//! trip.
+//! applies without converting. Windows keeps monitor positions in physical pixels, but
+//! restores the logical size at the destination DPI when its saved frame matches.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Must match `minWidth`/`minHeight` and `width`/`height` of the main window in
 /// `tauri.conf.json`. Logical pixels.
-const MIN_WINDOW_SIZE: (u32, u32) = (900, 600);
+const MIN_WINDOW_SIZE: (u32, u32) = (760, 600);
 const DEFAULT_WINDOW_SIZE: (u32, u32) = (1280, 800);
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
@@ -108,12 +108,8 @@ impl WindowGeometry {
 /// physical size that minimum can have) is corrupt and falls back to the default.
 pub(crate) fn sane_window_size(saved: (u32, u32), default_scale: f64) -> (u32, u32) {
     let scale = if default_scale.is_finite() && default_scale >= 1.0 { default_scale } else { 1.0 };
-    let sane = |value: u32, min: u32, default: u32| if value >= min { value } else { default };
-    let (width, height) = (
-        sane((saved.0 as f64 / scale).round() as u32, MIN_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.0),
-        sane((saved.1 as f64 / scale).round() as u32, MIN_WINDOW_SIZE.1, DEFAULT_WINDOW_SIZE.1),
-    );
-    (((width as f64) * scale).round() as u32, ((height as f64) * scale).round() as u32)
+    let (width, height) = sane_logical_size((saved.0 as f64 / scale).round(), (saved.1 as f64 / scale).round());
+    ((width * scale).round() as u32, (height * scale).round() as u32)
 }
 
 pub(crate) fn persisted_main_window_state_flags() -> StateFlags {
@@ -143,7 +139,10 @@ pub(crate) fn restore_main_window_state<R: Runtime>(app: &AppHandle<R>) {
     let primary = window.primary_monitor().ok().flatten().map(|monitor| MonitorRect::from(&monitor));
 
     if let Some(state) = &state {
-        let _ = window.set_decorations(state.decorated);
+        let decorated = crate::native_window_decorations_override(std::env::consts::OS).unwrap_or(state.decorated);
+        if window.is_decorated().ok() != Some(decorated) {
+            let _ = window.set_decorations(decorated);
+        }
     }
     // Only macOS has one logical frame for all displays (AppKit points), which
     // is the setup issue #13168 is about. Elsewhere displays have separate pixel
@@ -158,7 +157,7 @@ pub(crate) fn restore_main_window_state<R: Runtime>(app: &AppHandle<R>) {
         Some(geometry) => persist_logical_geometry(app, &geometry),
         None => {
             if let Some(state) = &state {
-                restore_physical_window_state(&window, state, &monitors);
+                restore_physical_window_state(&window, state, stored, &monitors);
             }
         }
     }
@@ -263,9 +262,9 @@ pub(crate) fn save_current_main_window_geometry<R: Runtime>(app: &AppHandle<R>) 
 /// older than the plugin's and restore a previous session's frame. Saves are
 /// debounced and read the window when they run, so a burst of events (a drag,
 /// a fullscreen or maximize animation) stores only the frame it settles on.
-/// Only macOS restores from the file, so other platforms skip the writes.
+/// macOS restores the entire frame. Windows also needs the scale at save time.
 pub(crate) fn track_main_window_geometry<R: Runtime>(app: &AppHandle<R>) {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return;
     }
     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
@@ -311,7 +310,7 @@ fn current_main_window_geometry<R: Runtime>(app: &AppHandle<R>) -> Option<Window
 /// Writes the main window's entry into DBX's geometry file, keeping any other
 /// entries. The plugin never touches this file.
 fn persist_logical_geometry<R: Runtime>(app: &AppHandle<R>, geometry: &WindowGeometry) {
-    let Ok(dir) = app.path().app_config_dir() else {
+    let Some(dir) = geometry_dir(app) else {
         return;
     };
     let path = dir.join(GEOMETRY_FILENAME);
@@ -333,8 +332,17 @@ fn updated_geometry_file(existing: Option<&[u8]>, label: &str, geometry: &Window
 }
 
 fn load_main_window_geometry<R: Runtime>(app: &AppHandle<R>) -> Option<WindowGeometry> {
-    let path = app.path().app_config_dir().ok()?.join(GEOMETRY_FILENAME);
+    let path = geometry_dir(app)?.join(GEOMETRY_FILENAME);
     parse_geometry_file(&fs::read(path).ok()?, MAIN_WINDOW_LABEL)
+}
+
+fn geometry_dir<R: Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
+    if let Some(profile) = app.try_state::<crate::data_dir::DataDirResolution>() {
+        if profile.uses_custom_data_dir() {
+            return Some(profile.data_dir.clone());
+        }
+    }
+    app.path().app_config_dir().ok()
 }
 
 fn parse_geometry_file(bytes: &[u8], label: &str) -> Option<WindowGeometry> {
@@ -345,6 +353,7 @@ fn parse_geometry_file(bytes: &[u8], label: &str) -> Option<WindowGeometry> {
 fn restore_physical_window_state<R: Runtime>(
     window: &WebviewWindow<R>,
     state: &PersistedWindowState,
+    stored: Option<WindowGeometry>,
     monitors: &[MonitorRect],
 ) {
     let persisted_rect = saved_physical_rect(state);
@@ -357,17 +366,59 @@ fn restore_physical_window_state<R: Runtime>(
         .flatten()
         .or_else(|| window.primary_monitor().ok().flatten())
         .map(|monitor| MonitorRect::from(&monitor));
-    let monitor = matching_monitor(saved_rect, monitors).or(fallback_monitor);
-    let restored_rect = monitor.and_then(|monitor| corrected_window_rect(saved_rect, monitor)).unwrap_or(saved_rect);
+    let restored_rect = if cfg!(target_os = "windows") {
+        matching_monitor(persisted_rect, monitors)
+            .or(fallback_monitor)
+            .map(|target| windows_window_rect(persisted_rect, stored, target, scale_factor))
+            .unwrap_or(saved_rect)
+    } else {
+        matching_monitor(saved_rect, monitors)
+            .or(fallback_monitor)
+            .and_then(|monitor| corrected_window_rect(saved_rect, monitor))
+            .unwrap_or(saved_rect)
+    };
 
-    let restored = window
-        .set_size(PhysicalSize::new(restored_rect.width, restored_rect.height))
-        .and_then(|_| window.set_position(PhysicalPosition::new(restored_rect.x, restored_rect.y)))
-        .is_ok();
+    let size = PhysicalSize::new(restored_rect.width, restored_rect.height);
+    let position = PhysicalPosition::new(restored_rect.x, restored_rect.y);
+    // Moving to a different Windows display can itself trigger a DPI resize.
+    let restored = if cfg!(target_os = "windows") {
+        window.set_position(position).and_then(|_| window.set_size(size))
+    } else {
+        window.set_size(size).and_then(|_| window.set_position(position))
+    }
+    .is_ok();
 
     if restored && restored_rect != persisted_rect {
         let _ = window.app_handle().save_window_state(persisted_main_window_state_flags());
     }
+}
+
+/// Windows monitor origins share a physical pixel space. Scale only the size.
+/// The plugin and DBX write independently, so reject stale geometry after a
+/// crash, a profile change or an interrupted resize.
+fn windows_window_rect(
+    saved: PhysicalWindowRect,
+    stored: Option<WindowGeometry>,
+    monitor: MonitorRect,
+    initial_scale: f64,
+) -> PhysicalWindowRect {
+    let (width, height) = match stored.filter(WindowGeometry::is_usable).filter(|g| {
+        (g.width * g.scale_factor).round() == f64::from(saved.width)
+            && (g.height * g.scale_factor).round() == f64::from(saved.height)
+            && (g.x * g.scale_factor).round() == f64::from(saved.x)
+            && (g.y * g.scale_factor).round() == f64::from(saved.y)
+            && g.scale_factor >= 1.0
+    }) {
+        Some(g) => {
+            let (width, height) = sane_logical_size(g.width, g.height);
+            let scale = clean_scale_factor(monitor.scale_factor);
+            ((width * scale).round() as u32, (height * scale).round() as u32)
+        }
+        // Keep the physical restore policy for profiles without matching logical geometry.
+        None => sane_window_size((saved.width, saved.height), initial_scale),
+    };
+    let resized = PhysicalWindowRect { width, height, ..saved };
+    corrected_window_rect(resized, monitor).unwrap_or(resized)
 }
 
 /// Last-resort physical placement: clamp the rect onto `monitor`.
@@ -417,10 +468,38 @@ fn monitor_rects<R: Runtime>(window: &WebviewWindow<R>) -> Vec<MonitorRect> {
     monitors
 }
 
+fn main_window_state_path<R: Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join(app.filename()))
+}
+
+pub(crate) fn saved_main_window_state_entry<R: Runtime>(app: &AppHandle<R>) -> Option<serde_json::Value> {
+    let states: serde_json::Value = serde_json::from_slice(&fs::read(main_window_state_path(app)?).ok()?).ok()?;
+    states.get(MAIN_WINDOW_LABEL).cloned()
+}
+
 fn load_main_window_state<R: Runtime>(app: &AppHandle<R>) -> Option<PersistedWindowState> {
-    let path = app.path().app_config_dir().ok()?.join(app.filename());
-    let states: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    serde_json::from_value(states.get("main")?.clone()).ok()
+    serde_json::from_value(saved_main_window_state_entry(app)?).ok()
+}
+
+/// The window-state plugin flushes the initial hidden frame before the app's
+/// Exit callback. Put back the last displayed frame if no reveal ever occurred.
+pub(crate) fn preserve_unopened_main_window_state<R: Runtime>(app: &AppHandle<R>, saved: &serde_json::Value) {
+    let save = || -> Option<()> {
+        use std::io::Write;
+        let path = main_window_state_path(app)?;
+        let mut states: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        if states.get(MAIN_WINDOW_LABEL) == Some(saved) {
+            return Some(());
+        }
+        states.insert(MAIN_WINDOW_LABEL.to_string(), saved.clone());
+        let mut temporary = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+        temporary.write_all(&serde_json::to_vec_pretty(&states).ok()?).ok()?;
+        temporary.persist(path).ok()?;
+        Some(())
+    };
+    if save().is_none() {
+        log::warn!("[WINDOW] Could not preserve the window state of an unopened tray start");
+    }
 }
 
 fn saved_physical_rect(state: &PersistedWindowState) -> PhysicalWindowRect {

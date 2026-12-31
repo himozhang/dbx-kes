@@ -19,21 +19,23 @@ import com.dbx.agent.QueryPageResult;
 import com.dbx.agent.QueryResult;
 import com.dbx.agent.TableInfo;
 import com.dbx.agent.TriggerInfo;
+import java.math.BigDecimal;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class Db2Agent extends AbstractJdbcAgent {
     private static final String LARGE_VALUE_BYTES_COLUMN_PREFIX = "__DBX_LARGE_VALUE_BYTES_";
     private static final String DEFERRED_LOB_MARKER = "D:1";
+    private static final int UNDECODABLE_CATALOG_VALUE_ERROR = -4220;
     private static final Set<String> NUMERIC_PRECISION_TYPES = Set.of(
         "DECIMAL", "NUMERIC", "INTEGER", "SMALLINT", "BIGINT", "REAL", "DOUBLE", "FLOAT"
     );
@@ -48,6 +50,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
     }
 
     @Override
+    public boolean usesSessionSchemaTemporaryTables() {
+        return true;
+    }
+
+    @Override
     public String setSchemaSQL(String schema) {
         return "SET SCHEMA " + JdbcIdentifiers.INSTANCE.doubleQuote(schema);
     }
@@ -55,13 +62,6 @@ public final class Db2Agent extends AbstractJdbcAgent {
     @Override
     protected String buildJdbcUrl(ConnectParams params) {
         return buildUrl(params);
-    }
-
-    @Override
-    protected Properties buildConnectionProperties(ConnectParams params) {
-        Properties properties = super.buildConnectionProperties(params);
-        properties.setProperty("db2.jcc.charsetDecoderEncoder", "3");
-        return properties;
     }
 
     @Override
@@ -108,18 +108,12 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<TableInfo> listTables(String schema) {
         return unchecked(() -> {
             List<TableInfo> result = new ArrayList<>();
-            String sql = "SELECT TABNAME, TYPE, REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TYPE IN ('T','V') ORDER BY TABNAME";
+            String sql = "SELECT TABNAME, TYPE, REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TYPE IN ('T','N','A','V') ORDER BY TABNAME";
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                 stmt.setString(1, schema);
                 try (ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
-                        String db2Type = rs.getString(2).trim();
-                        String type = switch (db2Type) {
-                            case "T" -> "TABLE";
-                            case "V" -> "VIEW";
-                            default -> db2Type;
-                        };
-                        result.add(new TableInfo(rs.getString(1).trim(), type, rs.getString(3)));
+                        result.add(new TableInfo(rs.getString(1).trim(), db2TableType(rs.getString(2)), metadataString(rs, 3)));
                     }
                 }
             }
@@ -129,11 +123,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
 
     @Override
     public List<TableInfo> listTables(String schema, MetadataListConstraints constraints) {
-        MetadataListConstraints normalized = MetadataListConstraints.orNone(constraints);
+        MetadataListConstraints normalized = db2Constraints(constraints);
         if (isUnconstrained(normalized)) {
             return listTables(schema);
         }
-        if (!normalized.includesTableLikeTypes()) {
+        if (db2TableTypes(normalized).isEmpty()) {
             return List.of();
         }
         try {
@@ -157,7 +151,7 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 MetadataSqlSupport.bind(stmt, args);
                 try (ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
-                        result.add(new TableInfo(rs.getString(1).trim(), db2TableType(rs.getString(2)), rs.getString(3)));
+                        result.add(new TableInfo(rs.getString(1).trim(), db2TableType(rs.getString(2)), metadataString(rs, 3)));
                     }
                 }
             }
@@ -188,12 +182,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
 
     @Override
     public List<ObjectInfo> listObjects(String schema, MetadataListConstraints constraints) {
-        MetadataListConstraints normalized = MetadataListConstraints.orNone(constraints);
+        MetadataListConstraints normalized = db2Constraints(constraints);
         if (isUnconstrained(normalized)) {
             return listObjects(schema);
-        }
-        if (!includesSupportedObjects(normalized)) {
-            return List.of();
         }
         try {
             return queryConstrainedObjects(schema, normalized);
@@ -207,9 +198,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
             List<ObjectInfo> result = new ArrayList<>();
             List<String> branches = new ArrayList<>();
             List<Object> args = new ArrayList<>();
-            if (constraints.includesTableLikeTypes()) {
+            if (!db2TableTypes(constraints).isEmpty()) {
                 StringBuilder tableSql = new StringBuilder(
-                    "SELECT TABNAME AS OBJECT_NAME, CASE TYPE WHEN 'T' THEN 'TABLE' WHEN 'V' THEN 'VIEW' ELSE TYPE END AS OBJECT_TYPE, REMARKS AS OBJECT_COMMENT FROM SYSCAT.TABLES WHERE TABSCHEMA = ?"
+                    "SELECT TABNAME AS OBJECT_NAME, CASE TYPE WHEN 'T' THEN 'TABLE' WHEN 'N' THEN 'NICKNAME' WHEN 'A' THEN 'ALIAS' WHEN 'V' THEN 'VIEW' ELSE TYPE END AS OBJECT_TYPE, REMARKS AS OBJECT_COMMENT FROM SYSCAT.TABLES WHERE TABSCHEMA = ?"
                 );
                 args.add(schema);
                 appendDb2TableTypePredicate(tableSql, args, constraints);
@@ -235,7 +226,7 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 MetadataSqlSupport.bind(stmt, args);
                 try (ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
-                        result.add(new ObjectInfo(rs.getString(1).trim(), rs.getString(2), schema, rs.getString(3)));
+                        result.add(new ObjectInfo(rs.getString(1).trim(), rs.getString(2), schema, metadataString(rs, 3)));
                     }
                 }
             }
@@ -304,10 +295,10 @@ public final class Db2Agent extends AbstractJdbcAgent {
                             name,
                             dataType,
                             "Y".equals(rs.getString("NULLS").trim()),
-                            trimNullable(rs.getString("DEFAULT")),
+                            trimNullable(metadataString(rs, "DEFAULT")),
                             pkColumns.contains(name),
                             null,
-                            rs.getString("REMARKS"),
+                            metadataString(rs, "REMARKS"),
                             NUMERIC_PRECISION_TYPES.contains(typeName) ? length : null,
                             NUMERIC_SCALE_TYPES.contains(typeName) ? scale : null,
                             CHARACTER_LENGTH_TYPES.contains(typeName) ? length : null
@@ -493,6 +484,10 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 byte[] value = rs.getBytes(index);
                 return rs.wasNull() ? null : JdbcExecutor.bytesToHex(value);
             }
+            if (sqlType == Types.DECIMAL || sqlType == Types.NUMERIC) {
+                BigDecimal value = rs.getBigDecimal(index);
+                return value == null ? null : value.toPlainString();
+            }
             Object value = rs.getObject(index);
             return rs.wasNull() ? null : value == null ? null : value.toString();
         });
@@ -646,22 +641,27 @@ public final class Db2Agent extends AbstractJdbcAgent {
         return !constraints.hasFilter() && !constraints.hasLimit() && !constraints.hasOffset() && !constraints.hasObjectTypes();
     }
 
-    private static boolean includesSupportedObjects(MetadataListConstraints constraints) {
-        return constraints.includesTableLikeTypes() || constraints.objectTypeAllowed("PROCEDURE");
+    private static MetadataListConstraints db2Constraints(MetadataListConstraints constraints) {
+        MetadataListConstraints request = MetadataListConstraints.orNone(constraints);
+        if (!request.hasObjectTypes() || !request.tableTypeAllowed("TABLE")) {
+            return request;
+        }
+        // The sidebar requests TABLE for all three kinds. Expand before SQL paging
+        // and in-memory filtering so the two paths return the same catalog rows.
+        List<String> types = new ArrayList<>(request.getObjectTypes());
+        types.add("NICKNAME");
+        types.add("ALIAS");
+        return new MetadataListConstraints(request.getFilter(), request.getLimit(), request.getOffset(), types, request.isExactIdentity());
+    }
+
+    private static List<String> db2TableTypes(MetadataListConstraints constraints) {
+        return List.of("T", "N", "A", "V").stream()
+            .filter(code -> constraints.tableTypeAllowed(db2TableType(code)))
+            .toList();
     }
 
     private static void appendDb2TableTypePredicate(StringBuilder sql, List<Object> args, MetadataListConstraints constraints) {
-        List<String> types = new ArrayList<>();
-        if (constraints.tableTypeAllowed("TABLE")) {
-            types.add("T");
-        }
-        if (constraints.tableTypeAllowed("VIEW")) {
-            types.add("V");
-        }
-        if (types.isEmpty()) {
-            sql.append(" AND 1 = 0");
-            return;
-        }
+        List<String> types = db2TableTypes(constraints);
         sql.append(" AND TYPE IN (").append(MetadataSqlSupport.placeholders(types.size())).append(")");
         args.addAll(types);
     }
@@ -670,6 +670,8 @@ public final class Db2Agent extends AbstractJdbcAgent {
         String db2Type = value == null ? "" : value.trim();
         return switch (db2Type) {
             case "T" -> "TABLE";
+            case "N" -> "NICKNAME";
+            case "A" -> "ALIAS";
             case "V" -> "VIEW";
             default -> db2Type;
         };
@@ -709,6 +711,37 @@ public final class Db2Agent extends AbstractJdbcAgent {
             }
         }
         return result;
+    }
+
+    /**
+     * Reads an optional catalog attribute (comments, defaults). JCC fails the read with
+     * ERRORCODE=-4220 when a stored value contains bytes that are invalid for the database
+     * encoding (e.g. a comment written by a legacy client in another codeset). These
+     * attributes are decorative, so treat such a value as absent instead of failing the
+     * whole listing. Any other failure propagates: only the known conversion error is
+     * tolerated. Write encoding stays strict: substituting characters on write would
+     * silently change user data.
+     */
+    private static String metadataString(ResultSet rs, int column) throws SQLException {
+        try {
+            return rs.getString(column);
+        } catch (SQLException e) {
+            if (e.getErrorCode() != UNDECODABLE_CATALOG_VALUE_ERROR) {
+                throw e;
+            }
+            return null;
+        }
+    }
+
+    private static String metadataString(ResultSet rs, String column) throws SQLException {
+        try {
+            return rs.getString(column);
+        } catch (SQLException e) {
+            if (e.getErrorCode() != UNDECODABLE_CATALOG_VALUE_ERROR) {
+                throw e;
+            }
+            return null;
+        }
     }
 
     private static String trimNullable(String value) {

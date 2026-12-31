@@ -123,6 +123,9 @@ async fn live_postgres_export_creates_views_after_the_views_they_read() {
             snapshot_session_id: None,
             batch_size: 1000,
             split_max_mb: None,
+            row_limit_per_table: None,
+            row_limit_sort_column: None,
+            row_limit_sort_descending: false,
         },
         |_| {},
     )
@@ -144,6 +147,7 @@ async fn live_postgres_export_creates_views_after_the_views_they_read() {
             skip_relational_constraints: false,
             failure_log_enabled: true,
             resolve_includes: false,
+            mysql_disable_autocommit: false,
             encoding: Default::default(),
         },
         &export_path,

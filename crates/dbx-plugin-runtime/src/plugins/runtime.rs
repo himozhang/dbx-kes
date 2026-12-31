@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
@@ -104,9 +104,22 @@ impl PluginSessionStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PluginHandshake {
     pub protocol_version: u32,
-    #[serde(default)]
+    /// `#[serde(default)]` only covers a missing field. A sidecar built
+    /// against the Go SDK before #14972 answers with an explicit JSON `null`
+    /// for a nil capabilities slice; treat that as empty instead of failing
+    /// the whole plugin initialization.
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub capabilities: Vec<String>,
     pub plugin: PluginHandshakeIdentity,
+}
+
+/// Accepts an explicit JSON `null` as an empty list.
+fn null_as_empty_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Vec<String>>::deserialize(deserializer)?;
+    Ok(value.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -384,6 +397,13 @@ impl PluginSidecarSession {
         self.status.borrow().clone()
     }
 
+    pub(super) fn has_pending_requests(&self) -> bool {
+        match self.pending.try_lock() {
+            Ok(pending) => !pending.is_empty(),
+            Err(_) => true,
+        }
+    }
+
     pub async fn handshake(&self) -> Option<PluginHandshake> {
         self.handshake.read().await.clone()
     }
@@ -498,8 +518,23 @@ impl PluginSidecarSession {
             permissions: &self.plugin.manifest.permissions,
         };
         let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
-        let handshake: PluginHandshake =
-            self.invoke_with_timeout("plugin/initialize", params, None, Some(PLUGIN_REQUEST_TIMEOUT)).await?;
+        let value = self.invoke_value("plugin/initialize", params, None, Some(PLUGIN_REQUEST_TIMEOUT)).await?;
+        // Point a malformed `capabilities` value at the field instead of
+        // failing with a bare decode error (#14972): `null` and an array of
+        // strings are accepted (see `null_as_empty_vec`); anything else is
+        // the plugin's bug, and the reporter needs the field name to find it.
+        if let Some(capabilities) = value.get("capabilities") {
+            let valid = capabilities.is_null()
+                || capabilities.as_array().is_some_and(|items| items.iter().all(|item| item.is_string()));
+            if !valid {
+                return Err(format!(
+                    "Plugin '{}' initialize result has invalid 'capabilities': expected an array of strings",
+                    self.plugin.manifest.id
+                ));
+            }
+        }
+        let handshake: PluginHandshake = serde_json::from_value(value)
+            .map_err(|error| format!("Failed to decode plugin '{}' result: {error}", self.plugin.manifest.id))?;
         if handshake.protocol_version != SUPPORTED_PLUGIN_PROTOCOL_VERSION {
             return Err(format!(
                 "Plugin selected protocol version {}, expected {}",
@@ -590,6 +625,10 @@ impl PluginSidecarSession {
         loop {
             let state = *prompt_state.borrow_and_update();
             if state.closed {
+                // 输出流关闭前可能已投递驱动错误。保留失败原因，但不能把关闭的连接报为成功。
+                if let Ok(Err(error)) = receiver.try_recv() {
+                    return Err(error);
+                }
                 return Err("Plugin session stopped".to_string());
             }
             let active = start.elapsed().saturating_sub(paused_total);
@@ -694,11 +733,17 @@ impl PluginSidecarSession {
                 Err(error) => error,
             };
             session.stdout_closed.store(true, Ordering::Release);
-            fail_pending(&session.pending, &message).await;
+            let pending_count = fail_pending(&session.pending, &message).await;
             // A plugin that died mid-prompt can no longer answer it.
             session.prompts.close();
             if matches!(session.status().state, PluginSessionState::Stopping | PluginSessionState::Stopped) {
                 return;
+            }
+            if pending_count > 0 {
+                log::warn!(
+                    "[plugin:{}] output stream ended with {pending_count} pending requests",
+                    session.plugin.manifest.id
+                );
             }
             let message = session.terminate_after_output_end(message).await;
             session.status.send_if_modified(|status| {
@@ -1173,11 +1218,13 @@ fn decode_response_value(plugin_id: &str, value: serde_json::Value) -> Result<se
     Ok(value.get("result").cloned().unwrap_or(serde_json::Value::Null))
 }
 
-async fn fail_pending(pending: &Mutex<HashMap<u64, PendingResponse>>, message: &str) {
+async fn fail_pending(pending: &Mutex<HashMap<u64, PendingResponse>>, message: &str) -> usize {
     let responses = std::mem::take(&mut *pending.lock().await);
+    let count = responses.len();
     for (_, sender) in responses {
         let _ = sender.send(Err(message.to_string()));
     }
+    count
 }
 
 fn validate_binary_channel(channel: &str) -> Result<(), String> {
@@ -1262,8 +1309,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        decode_response_value, read_limited_line, trim_ascii_whitespace, user_input_result, PromptActivity,
-        UserInputSpec, USER_INPUT_DEFAULT_TIMEOUT, USER_INPUT_MAX_OPTIONS, USER_INPUT_MAX_TIMEOUT,
+        decode_response_value, read_limited_line, trim_ascii_whitespace, user_input_result, PluginHandshake,
+        PromptActivity, UserInputSpec, USER_INPUT_DEFAULT_TIMEOUT, USER_INPUT_MAX_OPTIONS, USER_INPUT_MAX_TIMEOUT,
         USER_INPUT_MIN_TIMEOUT,
     };
     use super::{plugin_stderr_hint, PLUGIN_JAVA_TOO_OLD_MESSAGE};
@@ -1272,6 +1319,44 @@ mod tests {
     #[cfg(unix)]
     use crate::plugins::{InstalledPlugin, PluginManifest, PluginRuntimeEnv};
     use tokio::io::BufReader;
+
+    #[test]
+    fn handshake_accepts_missing_null_and_array_capabilities() {
+        for (capabilities, expected) in [
+            (None, vec![]),
+            (Some(serde_json::Value::Null), vec![]),
+            (Some(serde_json::json!([])), vec![]),
+            (Some(serde_json::json!(["commands", "events"])), vec!["commands", "events"]),
+        ] {
+            let mut value = serde_json::json!({
+                "protocolVersion": 1,
+                "plugin": { "id": "sample.plugin", "version": "1.0.0" }
+            });
+            if let Some(capabilities) = capabilities {
+                value["capabilities"] = capabilities;
+            }
+            let handshake: PluginHandshake = serde_json::from_value(value).unwrap();
+            assert_eq!(handshake.capabilities, expected);
+            assert_eq!(serde_json::to_value(&handshake).unwrap()["capabilities"], serde_json::json!(expected));
+            assert_eq!(handshake.protocol_version, 1);
+            assert_eq!(handshake.plugin.id, "sample.plugin");
+            assert_eq!(handshake.plugin.version, "1.0.0");
+        }
+    }
+
+    #[test]
+    fn handshake_rejects_invalid_capabilities() {
+        for capabilities in
+            [serde_json::json!("commands"), serde_json::json!({}), serde_json::json!([1]), serde_json::json!([null])]
+        {
+            assert!(serde_json::from_value::<PluginHandshake>(serde_json::json!({
+                "protocolVersion": 1,
+                "plugin": { "id": "sample.plugin", "version": "1.0.0" },
+                "capabilities": capabilities
+            }))
+            .is_err());
+        }
+    }
 
     async fn assert_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
         std::future::poll_fn(|context| {
@@ -1645,6 +1730,31 @@ sleep 30
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn closed_session_preserves_pending_connection_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        write_questioning_sidecar(dir.path());
+        let session = questioning_session(dir.path()).await;
+        let (driver, driver_response) = tokio::sync::oneshot::channel();
+        let (pending, pending_response) = tokio::sync::oneshot::channel();
+        let (_unanswered, unanswered_response) = tokio::sync::oneshot::channel();
+        driver.send(Err("Driver unavailable".to_string())).unwrap();
+        session.pending.lock().await.insert(42, pending);
+        super::fail_pending(&session.pending, "Plugin 'sample.sidecar' closed its output stream").await;
+        session.prompts.close();
+
+        let timeout = Duration::from_secs(30);
+        let driver_error = session.await_response(driver_response, "connection/test", timeout).await;
+        let exit_error = session.await_response(pending_response, "connection/connect", timeout).await;
+        let stopped = session.await_response(unanswered_response, "connection/test", timeout).await;
+        session.shutdown().await.unwrap();
+
+        assert_eq!(driver_error.unwrap_err(), "Driver unavailable");
+        assert_eq!(exit_error.unwrap_err(), "Plugin 'sample.sidecar' closed its output stream");
+        assert_eq!(stopped.unwrap_err(), "Plugin session stopped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn concurrent_response_deadlines_pause_and_resume_together() {
         let dir = tempfile::tempdir().unwrap();
         write_questioning_sidecar(dir.path());
@@ -1861,6 +1971,104 @@ sleep 30
         assert_eq!(event.params["value"], 50);
         session.shutdown().await.unwrap();
         assert_eq!(session.status().state, PluginSessionState::Stopped);
+    }
+
+    /// A sidecar that answers `plugin/initialize` with an explicit JSON `null`
+    /// for `capabilities` (what a nil slice encodes as in the Go SDK, #14972)
+    /// must still initialize, with no capabilities.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initializes_sidecar_with_null_capabilities() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("plugin.sh");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+IFS= read -r initialize
+initialize_id=$(printf '%s' "$initialize" | sed -E 's/.*"id":([0-9]+).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"capabilities":null,"plugin":{"id":"sample.sidecar","version":"1.0.0"}}}\n' "$initialize_id"
+sleep 30
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1,
+            "id": "sample.sidecar",
+            "name": "Sample Sidecar",
+            "version": "1.0.0",
+            "publisher": "dbx",
+            "engines": { "dbx": ">=0.1.0", "host_api": "^1.0" },
+            "entrypoints": {
+                "backend": {
+                    "protocol_versions": [1],
+                    "transport": "stdio-jsonl",
+                    "executable": "plugin.sh"
+                }
+            }
+        }))
+        .unwrap();
+        let plugin = InstalledPlugin::new(manifest, dir.path().to_path_buf(), "0.5.67");
+        let session = PluginSidecarSession::start(plugin, "0.5.67", PluginRuntimeEnv::default())
+            .await
+            .expect("a null capabilities field should initialize as empty");
+        assert_eq!(session.status().state, PluginSessionState::Running);
+        assert!(session.handshake().await.unwrap().capabilities.is_empty());
+        session.shutdown().await.unwrap();
+        assert_eq!(session.status().state, PluginSessionState::Stopped);
+    }
+
+    /// A `capabilities` value that is neither null nor an array of strings
+    /// must fail with an error that names the field, not a bare decode error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_non_array_capabilities_with_field_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("plugin.sh");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+IFS= read -r initialize
+initialize_id=$(printf '%s' "$initialize" | sed -E 's/.*"id":([0-9]+).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"capabilities":"events","plugin":{"id":"sample.sidecar","version":"1.0.0"}}}\n' "$initialize_id"
+sleep 30
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1,
+            "id": "sample.sidecar",
+            "name": "Sample Sidecar",
+            "version": "1.0.0",
+            "publisher": "dbx",
+            "engines": { "dbx": ">=0.1.0", "host_api": "^1.0" },
+            "entrypoints": {
+                "backend": {
+                    "protocol_versions": [1],
+                    "transport": "stdio-jsonl",
+                    "executable": "plugin.sh"
+                }
+            }
+        }))
+        .unwrap();
+        let plugin = InstalledPlugin::new(manifest, dir.path().to_path_buf(), "0.5.67");
+        let error = match PluginSidecarSession::start(plugin, "0.5.67", PluginRuntimeEnv::default()).await {
+            Ok(_) => panic!("a string capabilities field should fail initialization"),
+            Err(error) => error,
+        };
+        assert!(error.contains("'capabilities'"), "unexpected error: {error}");
+        assert!(error.contains("array of strings"), "unexpected error: {error}");
     }
 
     #[cfg(unix)]

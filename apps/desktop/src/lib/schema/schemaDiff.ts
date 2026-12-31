@@ -45,6 +45,10 @@ export function databaseTypeToDialectKind(dbType: DatabaseType): string {
   return DIALECT_KIND_MAP[dbType] ?? "unsupported";
 }
 
+export function canRefreshSchemaSyncDatabaseName(target: DatabaseType, state: { dirty: boolean; confirming: boolean; busy: boolean }): boolean {
+  return databaseTypeToDialectKind(target) === "mysql" && !state.dirty && !state.confirming && !state.busy;
+}
+
 /** The connection fields the JDBC product inference reads. */
 export type SchemaDiffDialectConnection = Partial<Pick<ConnectionConfig, "db_type" | "driver_profile" | "driver_label" | "connection_string" | "url_params" | "jdbc_driver_class" | "jdbc_driver_paths" | "database_info" | "external_config" | "username">>;
 
@@ -271,6 +275,7 @@ export interface SchemaDiffPreparationOptions {
   compatibilityThreshold?: number;
   fieldMappings?: FieldMappingEntry[];
   tableMappings?: SchemaDiffTableMapping[];
+  targetServerVersion?: string;
 }
 
 export interface RenameCandidate {
@@ -363,6 +368,7 @@ export interface SchemaDiffPreparation {
   renameCandidates?: RenameCandidate[];
   rollbackGraph?: unknown;
   compatibilityWarnings?: CompatibilityWarning[];
+  versionCompatibilityWarnings?: CompatibilityWarning[];
   permissionDiffs?: PermissionDiff[];
   permissionSyncSql?: string;
   dependencyGraph?: DependencyGraph;
@@ -375,11 +381,13 @@ export interface SchemaSyncSqlPlan {
   missingRollbackObjects: MissingRollbackObject[];
   forwardCompleteness?: RollbackCompleteness;
   generationIssues?: Array<{ direction: "forward" | "rollback"; kind: string; name: string; table?: string; reason: string }>;
+  versionCompatibilityWarnings?: CompatibilityWarning[];
 }
 
 export interface GenerateSchemaSyncPlanOptions {
   databaseType: DatabaseType;
   compareCharset?: boolean;
+  targetServerVersion?: string;
   targetSchema?: string;
   cascadeDelete?: boolean;
   sourceDialect?: string;
@@ -398,6 +406,8 @@ export interface GenerateSchemaSyncPlanOptions {
     target?: { connectionId: string; database: string; schema: string };
     tableMappings?: SchemaDiffTableMapping[];
   };
+  /** Honor "Include database name in generated SQL" for MySQL-like deploy scripts. */
+  includeDatabaseName?: boolean;
 }
 
 const MYSQL_LIKE_SCHEMA_DIFF_TARGET_TYPES = new Set<DatabaseType>(["mysql", "doris", "starrocks", "goldendb", "sundb", "databend", "gbase"]);
@@ -648,6 +658,23 @@ export function getOperationType(diffType: string): DiffOperationType {
   }
 }
 
+/**
+ * Whether a diff object starts selected in the review tree.
+ *
+ * Drops stay unselected so a review cannot turn into a destructive deploy by
+ * accident: comparing a sharded database against an unsharded one marks every
+ * table missing on the target as `delete`, and pre-checking those turned "review
+ * the diff" into "drop the extra tables" for one click (#14726). Anything the
+ * user actually wants to drop has to be ticked explicitly.
+ *
+ * Child units keep their own defaults: a modified index or foreign key is a
+ * DROP + CREATE pair that only makes sense as a whole, so it must not be split
+ * by this rule.
+ */
+export function defaultDiffObjectSelected(operationType: DiffOperationType): boolean {
+  return operationType !== "none" && operationType !== "delete";
+}
+
 export function getOperationLabel(operationType: DiffOperationType): string {
   switch (operationType) {
     case "modify":
@@ -785,7 +812,7 @@ export function convertToSchemaDiffObjects(tableDiffs: TableDiff[], functionDiff
       name: diff.name,
       sourceName: diff.type === "added" ? undefined : diff.name,
       targetName: diff.type === "removed" ? undefined : isRenamed ? newName : (diff.targetName ?? diff.name),
-      selected: opType !== "none",
+      selected: defaultDiffObjectSelected(opType),
       sourceDdl: diff.ddl,
       targetDdl: diff.targetDdl,
       deploySql: isRenamed && newName ? (diff.objectType === "view" ? `ALTER VIEW ${diff.name} RENAME TO ${newName};` : `RENAME TABLE ${diff.name} TO ${newName};`) : diff.syncSql,
@@ -809,7 +836,7 @@ export function convertToSchemaDiffObjects(tableDiffs: TableDiff[], functionDiff
       routineComparisonState: diff.type,
       sourceName: diff.type === "added" ? undefined : diff.name,
       targetName: diff.type === "removed" ? undefined : diff.name,
-      selected: getOperationType(diff.type) !== "none",
+      selected: defaultDiffObjectSelected(getOperationType(diff.type)),
       sourceDdl: diff.source?.definition,
       targetDdl: diff.target?.definition,
       changes: diff.changes,
@@ -824,7 +851,7 @@ export function convertToSchemaDiffObjects(tableDiffs: TableDiff[], functionDiff
       name: diff.name,
       sourceName: diff.type === "added" ? undefined : diff.name,
       targetName: diff.type === "removed" ? undefined : diff.name,
-      selected: true,
+      selected: defaultDiffObjectSelected(getOperationType(diff.type)),
       sourceDdl: diff.source ? buildSequenceDdl(diff.source) : undefined,
       targetDdl: diff.target ? buildSequenceDdl(diff.target) : undefined,
       changes: diff.changes,
@@ -839,7 +866,7 @@ export function convertToSchemaDiffObjects(tableDiffs: TableDiff[], functionDiff
       name: diff.name,
       sourceName: diff.type === "added" ? undefined : diff.name,
       targetName: diff.type === "removed" ? undefined : diff.name,
-      selected: true,
+      selected: defaultDiffObjectSelected(getOperationType(diff.type)),
       changes: diff.changes,
     });
   }
@@ -852,7 +879,7 @@ export function convertToSchemaDiffObjects(tableDiffs: TableDiff[], functionDiff
       name: diff.objectName,
       sourceName: diff.type === "added" ? undefined : diff.objectName,
       targetName: diff.type === "removed" ? undefined : diff.objectName,
-      selected: true,
+      selected: defaultDiffObjectSelected(getOperationType(diff.type)),
       changes: diff.changes,
     });
   }
@@ -1339,6 +1366,21 @@ export function schemaDiffReviewAlert(destructiveStatementCount: number, compati
   if (destructiveStatementCount > 0) return "destructive";
   if (compatibilityWarningCount > 0) return "compatibility";
   return null;
+}
+
+export function mergeSchemaDiffCompatibilityWarnings(...groups: ReadonlyArray<readonly CompatibilityWarning[] | undefined>): CompatibilityWarning[] {
+  const merged: CompatibilityWarning[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    if (!group) continue;
+    for (const warning of group) {
+      const key = `${warning.table}\u0000${warning.column}\u0000${warning.sourceType}\u0000${warning.targetType}\u0000${warning.message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(warning);
+    }
+  }
+  return merged;
 }
 
 export function groupDiffObjects(objects: SchemaDiffObject[]): OperationGroup[] {

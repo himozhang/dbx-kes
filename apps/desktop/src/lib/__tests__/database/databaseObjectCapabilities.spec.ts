@@ -14,6 +14,11 @@ import {
 import { buildObjectGroupPlaceholderNodes } from "@/lib/table/tableTree";
 
 describe("databaseObjectCapabilities", () => {
+  it("advertises sequence source for SunDB without enabling it for generic JDBC", () => {
+    expect(databaseObjectCapabilities("sundb").sourceReadable).toContain("SEQUENCE");
+    expect(sidebarObjectKindsForDatabase("jdbc")).not.toContain("SEQUENCE");
+  });
+
   it.each(["oracle", "oceanbase-oracle", "dameng"] as const)("exposes the schema index group for %s without advertising index source", (dbType) => {
     const capabilities = databaseObjectCapabilities(dbType);
     expect(capabilities.sidebarObjects).toContain("INDEX");
@@ -188,6 +193,22 @@ describe("databaseObjectCapabilities", () => {
     expect(databaseObjectCapabilities("opengauss", "A").sourceReadable).toEqual(expect.arrayContaining(["PACKAGE", "PACKAGE_BODY"]));
   });
 
+  it("exposes packages only for Vastbase A compatibility mode", () => {
+    expect(sidebarObjectKindsForDatabase("vastbase", "A")).toEqual(expect.arrayContaining(["PACKAGE", "PACKAGE_BODY"]));
+    expect(sidebarObjectKindsForDatabase("vastbase", "a")).toContain("PACKAGE");
+    // The agent reports the server's raw value, which may spell A-mode as O,
+    // ORA, or ORACLE on other kernels.
+    for (const mode of ["O", "ORA", "ORACLE", "oracle"]) {
+      expect(sidebarObjectKindsForDatabase("vastbase", mode), mode).toEqual(expect.arrayContaining(["PACKAGE", "PACKAGE_BODY"]));
+    }
+    for (const mode of ["B", "C", "PG", undefined]) {
+      expect(sidebarObjectKindsForDatabase("vastbase", mode), String(mode)).not.toContain("PACKAGE");
+    }
+    // A-mode packages are read back from gs_package, so their source actions
+    // must stay available (t8y2/dbx#15359).
+    expect(databaseObjectCapabilities("vastbase", "A").sourceReadable).toEqual(expect.arrayContaining(["PACKAGE", "PACKAGE_BODY"]));
+  });
+
   it("enables custom type details only for verified PG-family databases", () => {
     for (const dbType of ["postgres", "opengauss", "gaussdb", "kingbase", "vastbase"] as const) {
       expect(customTypeCapabilities(dbType), dbType).toEqual({ details: true, members: true, ddl: true });
@@ -219,11 +240,7 @@ describe("databaseObjectCapabilities", () => {
   });
 
   it("gates sidebar object kinds per engine", () => {
-    // GBase 8s only lists tables and views.
-    expect(sidebarObjectKindsForDatabase("gbase8s")).toEqual(["TABLE", "VIEW"]);
-    expect(databaseObjectCapabilities("gbase8s").sourceReadable).toEqual(["VIEW"]);
-    // Native Informix lists procedures/functions from sysprocedures natively.
-    for (const dbType of ["gbase", "informix"] as const) {
+    for (const dbType of ["gbase", "gbase8s", "informix"] as const) {
       // "gbase" has no explicit entry: in production it resolves to the "mysql"
       // effective type, so direct callers hit the unknown-type ROUTINE_OBJECTS fallback.
       expect(sidebarObjectKindsForDatabase(dbType)).toEqual(["TABLE", "VIEW", "PROCEDURE", "FUNCTION"]);
