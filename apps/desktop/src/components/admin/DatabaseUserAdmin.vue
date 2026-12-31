@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { AlertTriangle, Check, Gauge, Globe2, KeyRound, Lock, Loader2, Plus, RefreshCcw, Search, ShieldCheck, Trash2, Unlock, UserRound } from "@lucide/vue";
+import { AlertTriangle, Check, Gauge, Globe2, KeyRound, Loader2, Lock, Plus, RefreshCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, Unlock, UserRound } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -21,6 +21,9 @@ import type { ConnectionConfig } from "@/types/database";
 import * as api from "@/lib/backend/api";
 import { executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
 import MysqlResourceLimitsEditor from "./MysqlResourceLimits.vue";
+import KingbaseRoleAttributesPanel from "./KingbaseRoleAttributesPanel.vue";
+import KingbaseObjectPrivilegesPanel from "./KingbaseObjectPrivilegesPanel.vue";
+import KingbaseRoleMembersPanel from "./KingbaseRoleMembersPanel.vue";
 import {
   mysqlUserAccount,
   mysqlLimitKeys,
@@ -98,6 +101,9 @@ let grantsRequestId = 0;
 
 const createDialogOpen = ref(false);
 const hostDialogOpen = ref(false);
+const roleAttributesOpen = ref(false);
+const objectPrivilegesOpen = ref(false);
+const roleMembersOpen = ref(false);
 const passwordDialogOpen = ref(false);
 const sqlDialogOpen = ref(false);
 const pendingSql = ref("");
@@ -190,6 +196,7 @@ trackUiState(() => ({
 const provider = computed(() => resolveDatabaseUserAdminProviderForConnection(props.connection));
 const connectionIdentity = computed(() => `${props.connection.id}:${connectionConfigFingerprint(props.connection)}`);
 const isOracle = computed(() => supportsOracleSecurity(props.connection));
+const isKingbase = computed(() => effectiveDatabaseTypeForConnection(props.connection) === "kingbase");
 const supported = computed(() => provider.value !== null || isOracle.value);
 const isPostgres = computed(() => provider.value?.dialect === "postgres");
 const actions = computed(() => (isOracle.value ? createOracleUserAdminActions(oracleSnapshot.value, selectedUser.value?.user, effectiveDatabaseTypeForConnection(props.connection) === "oracle") : provider.value));
@@ -637,6 +644,11 @@ function previewGeneratedSql(build: () => string, options: { danger?: boolean; a
     toast(t("userAdmin.applyFailed", { message: String(error) }), 5000);
     return false;
   }
+}
+
+/** KES 角色属性 / 对象权限 / 成员角色面板生成的语句统一走 SQL 预览与生产守卫。 */
+function previewKingbase(payload: { sql: string; danger?: boolean }) {
+  previewSql(payload.sql, { danger: payload.danger });
 }
 
 async function applyPendingSql() {
@@ -1162,6 +1174,9 @@ watch(
       passwordDialogOpen.value = false;
     }
     if (isOracle.value || provider.value?.authorizationModel === "postgres") grantOption.value = false;
+    roleAttributesOpen.value = false;
+    objectPrivilegesOpen.value = false;
+    roleMembersOpen.value = false;
     grantsLoaded.value = false;
     // 切换用户时清空上一位用户选择的授权范围，避免把权限误授给当前用户
     privilegeAuthorizations.value = [];
@@ -1203,6 +1218,9 @@ watch(
     passwordDialogOpen.value = false;
     hostDialogOpen.value = false;
     createDialogOpen.value = false;
+    roleAttributesOpen.value = false;
+    objectPrivilegesOpen.value = false;
+    roleMembersOpen.value = false;
     passwordReconnectRequired.value = false;
     passwordCleanupFailed.value = false;
     users.value = [];
@@ -1369,6 +1387,18 @@ onBeforeUnmount(() => {
             <Button v-if="canRenameUser" variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" @click="openHostDialog">
               <Globe2 class="h-3.5 w-3.5" />
               {{ t("userAdmin.changeHost") }}
+            </Button>
+            <Button v-if="isKingbase" variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" :disabled="passwordReconnectRequired" @click="roleAttributesOpen = true">
+              <SlidersHorizontal class="h-3.5 w-3.5" />
+              {{ t("kingbaseRole.attributesTitle") }}
+            </Button>
+            <Button v-if="isKingbase" variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" :disabled="passwordReconnectRequired" @click="objectPrivilegesOpen = true">
+              <ShieldCheck class="h-3.5 w-3.5" />
+              {{ t("kingbaseRole.objectTitle") }}
+            </Button>
+            <Button v-if="isKingbase" variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" :disabled="passwordReconnectRequired" @click="roleMembersOpen = true">
+              <UserRound class="h-3.5 w-3.5" />
+              {{ t("kingbaseRole.membersTitle") }}
             </Button>
             <Button v-if="canAlterPassword" variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" @click="passwordDialogOpen = true">
               <KeyRound class="h-3.5 w-3.5" />
@@ -1609,6 +1639,10 @@ onBeforeUnmount(() => {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+
+    <KingbaseRoleAttributesPanel v-if="isKingbase && selectedUser" v-model:open="roleAttributesOpen" :connection-id="connection.id" :role="selectedUser.user" @preview="previewKingbase" />
+    <KingbaseObjectPrivilegesPanel v-if="isKingbase && selectedUser" v-model:open="objectPrivilegesOpen" :connection-id="connection.id" :role="selectedUser.user" :default-database="connection.database" @preview="previewKingbase" />
+    <KingbaseRoleMembersPanel v-if="isKingbase && selectedUser" v-model:open="roleMembersOpen" :connection-id="connection.id" :role="selectedUser.user" @preview="previewKingbase" />
 
     <Dialog :open="sqlDialogOpen" @update:open="setSqlDialogOpen">
       <DialogContent class="max-w-2xl grid-rows-[auto_minmax(0,1fr)_auto]">
