@@ -3350,7 +3350,7 @@ export const useQueryStore = defineStore("query", () => {
       updateSql(id, refreshedSource);
       current.packageHeaderSource = packageHeaderSource;
       markTabClean(current);
-      revealPendingPackageMember(current);
+      revealPendingPackageMember(current.id);
     } catch {
       // 已有的源码依然可用，静默保留
     } finally {
