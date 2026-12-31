@@ -12,6 +12,7 @@ import type { PlDebugArgument, PlDebugCompilePreview, PlDebugInspectRequest, PlD
 import { resolvePlDebugAnonymousBlockText } from "@/lib/debug/plDebugAnonymousBlock";
 import { confirmedDebugCompilation, hasDebugCompilationObservation, matchesFrozenDebugCompilationSource } from "@/lib/debug/plDebugCompilationProof";
 import { encodeRoutineParameters, parameterDraft, parameterInputShape, routineInputComplete } from "@/lib/debug/plDebugParameters";
+import { plDebugStartPreparation, verifyDirectPlDebugTarget } from "@/lib/debug/plDebugStartVerification";
 import { type CompositeValue } from "@/lib/debug/plDebugComposite";
 import PlDebugCompositeEditor from "./PlDebugCompositeEditor.vue";
 
@@ -242,6 +243,31 @@ async function prepareNamedStart(request: PlDebugStartRequest, context: { connec
   return { ...request, targetSignature: next.signature };
 }
 
+type PlDebugStartContext = { connectionId: string; database: string; revision: string; isCurrent: () => boolean; verifySource?: () => Promise<void> };
+
+/** 直接附着前的失败原因换算成用户能看懂的一句话。 */
+function directStartError(result: { reason: "unsupported" | "invalid" | "transport" | "changed"; message?: string }) {
+  if (result.reason === "unsupported") return result.message || t("plDebug.launch.unsupported");
+  if (result.reason === "invalid") return t("plDebug.launch.invalidObject");
+  if (result.reason === "transport") return t("plDebug.start.metadataUnavailable");
+  return t("objects.sourceIdentityChanged");
+}
+
+/**
+ * 没有调试编译通道的方言（Kingbase）：调试器直接附着到已存在的例程，
+ * 启动前只核对智能体仍支持调试、例程定义未变化，不执行 DEBUG 编译。
+ */
+async function prepareDirectStart(request: PlDebugStartRequest, context: PlDebugStartContext) {
+  const { connectionId, database, revision, isCurrent } = context;
+  const { objectType, objectName, schema, packageName, targetSignature } = request;
+  if ((objectType !== "PROCEDURE" && objectType !== "FUNCTION") || !schema || !objectName || !targetSignature) return request;
+  const inspected = await store.inspectTarget(connectionId, database, { schema, objectType, objectName, packageName: packageName ?? undefined });
+  if (!isCurrent() || inspected.connectionRevision !== revision) throw new Error(t("objects.sourceIdentityChanged"));
+  const verified = verifyDirectPlDebugTarget({ inspected, signature: targetSignature, keyOf: store.workspaceSignatureKey });
+  if (!verified.ok) throw new Error(directStartError(verified));
+  return { ...request, targetSignature: verified.signature };
+}
+
 async function startDebug() {
   if (!canStart.value) return;
   starting.value = true;
@@ -271,7 +297,8 @@ async function startDebug() {
       JSON.stringify(startRequest.value) === fingerprint &&
       (!source || source.isCurrent());
     if (!isCurrent()) return;
-    const confirmed = await prepareNamedStart(request, { connectionId, database, revision, isCurrent, verifySource: source?.verifySource });
+    const confirmed =
+      plDebugStartPreparation(store.workspaceTarget?.databaseType) === "direct" ? await prepareDirectStart(request, { connectionId, database, revision, isCurrent }) : await prepareNamedStart(request, { connectionId, database, revision, isCurrent, verifySource: source?.verifySource });
     if (!confirmed || !isCurrent()) return;
     const result = await store.start(connectionId, database, confirmed, { riskAccepted: true, expectedConnectionRevision: revision, isCurrent, verifySource: source?.verifySource });
     if (!disposed && store.workspaceTarget === workspace) emit("started", result.debugId ?? "");
